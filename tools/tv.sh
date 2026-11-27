@@ -3,7 +3,8 @@
 #   on      wake it (Wake-on-LAN if it is off), screen on, wait until SSH answers
 #   off     screen off; the TV stays in standby (network alive), so `on` works later
 #   open    `on` + launch Free My TV (io.freemytv)
-#   status  reachable / screen state
+#   trust   check and remember the TV's SSH key (once; needed before the other commands)
+#   status  network reachability only
 # Configuration comes from the environment, nothing is stored in the repo:
 #   TV_IP            the TV's wired (Ethernet) IP; the Wi-Fi interface has another IP and MAC
 #   TV_MAC           the same interface's MAC, for Wake-on-LAN
@@ -18,14 +19,22 @@ IP=$TV_IP
 MAC=$TV_MAC
 APP=${TV_APP:-io.freemytv}
 PW=$TV_SSH_PASSWORD
-# The TV's host key is pinned on the first connection and must match afterwards (the password goes to it).
+# The password only goes to a host whose key was confirmed once with `tools/tv.sh trust` and still matches.
 KH=${XDG_STATE_HOME:-$HOME/.local/state}/freemytv/known_hosts
 mkdir -p "${KH%/*}"
 
 tv() {  # run a command on the TV; -tt because luna-send fails silently without a tty
-  sshpass -p "$PW" ssh -tt -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile="$KH" \
+  sshpass -p "$PW" ssh -tt -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$KH" \
     -o HostKeyAlgorithms=+ssh-rsa -o PubkeyAcceptedKeyTypes=+ssh-rsa -o LogLevel=ERROR \
     -o ConnectTimeout=8 -o NumberOfPasswordPrompts=1 "root@$IP" "$@" 2>&1 | tr -d '\r'
+}
+trust() {  # show the TV's SSH key fingerprint and, if you confirm it, remember it
+  local key; key=$(ssh-keyscan "$IP" 2>/dev/null) || true
+  [ -n "$key" ] || { echo "No consigo leer la clave SSH de $IP." >&2; exit 1; }
+  ssh-keygen -lf - <<<"$key"
+  read -r -p "¿Es la clave de tu TV? [s/N] " yn </dev/tty
+  [ "$yn" = s ] || { echo "Cancelado." >&2; exit 1; }
+  printf '%s\n' "$key" > "$KH"
 }
 up() { nc -z -G 2 "$IP" 22 2>/dev/null; }
 wol() {
@@ -63,6 +72,7 @@ case "${1:-}" in
   on)     on ;;
   off)    up || { echo "La TV no responde en $IP: no puedo apagar la pantalla." >&2; exit 1; }; power turnOffScreen ;;
   open)   on && sleep 2 && ok "luna-send-pub -n 1 -f luna://com.webos.applicationManager/launch '{\"id\":\"$APP\"}'" ;;
+  trust)  trust ;;
   status) if up; then echo "TV alcanzable en $IP"; else ping -c1 -t2 "$IP" >/dev/null 2>&1 && echo "Responde a ping, SSH cerrado" || echo "TV inalcanzable (apagada del todo o IP distinta)"; fi ;;
-  *)      echo "Uso: $0 on|off|open|status" >&2; exit 2 ;;
+  *)      echo "Uso: $0 on|off|open|trust|status" >&2; exit 2 ;;
 esac
