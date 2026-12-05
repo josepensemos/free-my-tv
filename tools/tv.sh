@@ -53,7 +53,7 @@ wait_ssh() {  # $1 = seconds
   return 1
 }
 ok() {  # run a command on the TV; succeeds only if it answers returnValue true (-102: the screen was already on)
-  local out; out=$(tv "$1")
+  local out; out=$(tv "$1") || { echo "$out" >&2; return 1; }
   grep -q -e '"returnValue": *true' -e '"-102"' <<<"$out" || { echo "$out" >&2; return 1; }
 }
 power() {  # $1 = turnOnScreen | turnOffScreen
