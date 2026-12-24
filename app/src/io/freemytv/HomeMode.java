@@ -915,9 +915,14 @@ final class HomeMode {
             }
             // The TV's own home screen and screensaver, recorded once (before ours replace them) so "original" restores
             // exactly what was there, on any brand.
+            boolean adopted = adopt(c, adb, s);
             String home = originalHome(s);
+            // The TV's home screen is off (adopted) or was until now: its Home button can't be timed (Original times it).
+            boolean wasOff = adopted && !home.isEmpty();
             if (home.isEmpty() || home.startsWith(PKG + "/")) {
-                String found = currentHome(adb);
+                String found = turnedOffHome(adb, s);
+                if (found != null) wasOff = true;
+                else found = currentHome(adb);
                 if (found == null) {
                     // No holder to read (Android 8 and 9 have no `cmd role`, and the chooser answers until a default is
                     // set), or it's ours: the TV's own, when it has exactly one (#453).
@@ -928,15 +933,16 @@ final class HomeMode {
                 home = found != null ? realHome(found) : "";
                 if (home.isEmpty()) AppLog.w("original home screen not recorded (HOME resolves to \"" + homeHolder(adb) + "\"): Original will pick the TV's own");
             }
+            if (wasOff && metrics(state(c), ORIGINAL) == null) putMetric(c, ORIGINAL, "at", System.currentTimeMillis());
             String dream = originalDream(s);
             if (dream.isEmpty()) dream = defaultDream(adb);
             JSONObject latest = state(c);
             latest.put("originalHome", home).put("originalDream", dream);
             String saver = adb.shell("settings get secure screensaver_components").trim();
-            if (!saver.contains(PKG + "/")) latest.put("originalScreensaver", safeComponents(saver));
+            if (!adopted && !saver.contains(PKG + "/")) latest.put("originalScreensaver", OriginalRecord.safeComponents(saver));
             boolean jm = hasJm(adb);
             String jmBefore = jm ? jmHome(adb) : "";
-            if (jm && !jmBefore.equals(PKG)) latest.put("originalJmHome", jmBefore.matches("[\\w.]*") ? jmBefore : "");
+            if (!adopted && jm && !jmBefore.equals(PKG)) latest.put("originalJmHome", jmBefore.matches("[\\w.]*") ? jmBefore : "");
             save(c, latest);
             // Turning off an app makes Android delete the Wi-Fi networks it saved (#14), and Original can't bring them
             // back. The TV's first setup usually saved the network (or its home screen did, which goes off too):
@@ -951,7 +957,9 @@ final class HomeMode {
             }
             // By name, for adb logcat: the message only says whether it was the setup app or the home screen (#411).
             if (!owners.isEmpty()) AppLog.w("Wi-Fi networks saved by " + String.join(", ", sorted(owners)));
-            boolean setupHome = setupIsHome(adb);
+            // Off since an earlier install (a reinstall), it answers no query: the TV's record says it was one.
+            Set<String> ours = recorded(adb);
+            boolean setupHome = setupIsHome(adb) || ours.contains(GOOGLE_SETUP);
             if (setupHome && owners.contains(GOOGLE_SETUP)) {
                 throw new IOException(Ui.tr("the TV's first setup saved the Wi-Fi, and turning it off would erase those networks. "
                         + "In Settings → Network & Internet, forget the network and connect again (networks out of range don't "
@@ -970,6 +978,7 @@ final class HomeMode {
             busy(c, Capabilities.screensaver(c) ? Ui.tr("Switching the home screen and screensaver…")
                     : Ui.tr("Switching the home screen…"));
             Watchdog.clear(c);
+            recordOriginal(adb, state(c));   // before anything changes: an uninstall erases the state file
             check(adb.shell("cmd package set-home-activity " + HOME_ACTIVITY), "Success",
                     Ui.tr("Android didn't accept the new home screen"));
             if (Config.SCREENSAVER) adb.shell("settings put secure screensaver_components " + DREAM);
@@ -984,7 +993,6 @@ final class HomeMode {
             Set<String> keptOff = new HashSet<>(stringList(state(c), "keptOff"));
             // Off now and not on our list: the person turned it off, unless an earlier install of Free My TV did (its
             // list lives in the TV's settings too, since an uninstall erases our state file).
-            Set<String> ours = recorded(adb);
             Set<String> offNow = packages(adb, "-d");
             // A reinstall starts from a fresh state: only the TV's record knows what an older version turned off that's
             // no longer on the list. One that won't turn on stays recorded, so Original tries again.
@@ -1003,6 +1011,11 @@ final class HomeMode {
                 AppLog.w("couldn't check what the TV's inputs need: nothing goes off this time");
                 needed = candidates;
             }
+            Set<String> going = new HashSet<>(candidates);
+            going.removeAll(needed);
+            going.removeAll(owners);
+            going.removeAll(keptOff);
+            record(adb, disabled, going);
             String homePkg = packageOf(home);
             boolean setupOn = setupHome && present.contains(GOOGLE_SETUP) && !keptOff.contains(GOOGLE_SETUP);
             int done = 0;
@@ -1027,7 +1040,7 @@ final class HomeMode {
                     AppLog.w("could not turn off " + pkg + ": " + out.trim());
                 }
             }
-            record(adb, disabled);
+            record(adb, disabled, Collections.emptySet());
             s = state(c);
             s.put("mode", FREE).put("since", System.currentTimeMillis()).put("homeReverted", false)
                     .put("disabled", new JSONArray(sorted(disabled))).put("setupHome", setupHome);
@@ -1061,6 +1074,8 @@ final class HomeMode {
 
     private static void applyOriginal(Context c) {
         JSONObject s = state(c);
+        // Not in Free My TV mode: after an uninstall or Clear data, or again after an Original that partly worked (pending).
+        boolean wasFree = FREE.equals(s.optString("mode"));
         if (AMAZON) {
             busy(c, Ui.tr("Turning Free My TV off…"));
             s = state(c);
@@ -1079,16 +1094,23 @@ final class HomeMode {
         }
         try (Adb adb = connect(c, s)) {
             busy(c, Ui.tr("Turning the apps back on…"));
+            adopt(c, adb, s);
             String home = originalHome(s);
-            Set<String> toEnable = new HashSet<>(stringList(s, "disabled"));
-            for (String pkg : targets(home, originalDream(s), true)) {
-                if (!Arrays.asList(DEBLOAT).contains(pkg) && !Arrays.asList(ASSISTANT).contains(pkg)) toEnable.add(pkg);
+            Set<String> disabled = new HashSet<>(stringList(s, "disabled"));
+            Set<String> recorded = recorded(adb);
+            // The TV's own ones even where no list names them, but only from Free My TV mode, which knows what was off
+            // before it (keptOff): otherwise one that's off may be the person's doing.
+            Set<String> more = new HashSet<>();
+            if (wasFree) for (String pkg : targets(home, originalDream(s), true)) {
+                if (!Arrays.asList(DEBLOAT).contains(pkg) && !Arrays.asList(ASSISTANT).contains(pkg)) more.add(pkg);
             }
-            toEnable.removeAll(stringList(s, "keptOff"));
+            Set<String> offNow = packages(adb, "-d");
+            Set<String> toEnable = OriginalRecord.toEnable(disabled, recorded, offNow, new HashSet<>(stringList(s, "keptOff")), more);
             Set<String> present = packages(adb, "");
+            if (present.isEmpty()) throw new IOException("pm list packages: no answer");   // nothing would come back, unsaid
             // The TV's home screen first and Google TV's setup app last, after the home screen is back: alone, its
             // recovery screen would take the Home button.
-            boolean setupBack = toEnable.remove(GOOGLE_SETUP) && packages(adb, "-d").contains(GOOGLE_SETUP);
+            boolean setupBack = toEnable.remove(GOOGLE_SETUP) && offNow.contains(GOOGLE_SETUP);
             List<String> order = sorted(toEnable);
             String homePkg = packageOf(home);
             if (order.remove(homePkg)) order.add(0, homePkg);
@@ -1103,7 +1125,17 @@ final class HomeMode {
                 if (!out.contains("new state: enabled")) failed.add(pkg);
             }
             busy(c, Ui.tr("Restoring the original home screen…"));
+            if (home.isEmpty()) {   // never recorded, but findable now that its package is back on
+                recorded.addAll(disabled);
+                home = homeAmong(adb, recorded);
+            }
+            if (home.isEmpty() && !wasFree) {   // none of ours: the home screen in use stays
+                String inUse = currentHome(adb);
+                if (inUse != null && !inUse.contains("FallbackHome")) home = realHome(inUse);
+            }
             boolean homeOk = restoreHome(adb, home);
+            // The TV's home screen still off (another launcher may answer HOME): not back, and the setup app waits for it.
+            for (String pkg : failed) if (tvHome(pkg, packageOf(home))) homeOk = false;
             if (hasJm(adb) && !setJmHome(adb, s.optString("originalJmHome", ""))) homeOk = false;
             if (setupBack) {
                 if (homeOk && adb.shell("pm enable " + GOOGLE_SETUP).contains("new state: enabled")) {
@@ -1112,8 +1144,9 @@ final class HomeMode {
                     failed.add(GOOGLE_SETUP);
                 }
             }
-            record(adb, new HashSet<>(failed));
             restoreScreensaver(adb, s);
+            // Last, and only what's back on leaves the list: with anything still off, Original can be chosen again (pending).
+            if (record(adb, new HashSet<>(failed), Collections.emptySet()) && homeOk) adb.shell("settings delete global " + ORIGINAL_RECORD);
             try {
                 remoteService(c, adb, false);
             } catch (IOException e) {
@@ -1185,7 +1218,7 @@ final class HomeMode {
         for (String line : adb.shell("cmd package query-activities --brief --user 0 -a android.intent.action.MAIN"
                 + " -c android.intent.category.HOME").split("\n")) {
             line = line.trim();
-            if (!COMPONENT.matcher(line).matches() || line.startsWith(PKG + "/") || line.startsWith(GOOGLE_SETUP + "/")
+            if (!OriginalRecord.COMPONENT.matcher(line).matches() || line.startsWith(PKG + "/") || line.startsWith(GOOGLE_SETUP + "/")
                     || line.contains("FallbackHome")) continue;
             if (!system.contains(packageOf(line))) continue;
             if (found != null) return null;      // two system home screens: don't guess
@@ -1205,6 +1238,28 @@ final class HomeMode {
         earlier.addAll(stringList(s, "disabled"));
         earlier.retainAll(packages(adb, "-d"));
         return earlier.isEmpty() ? stockHome(adb) : null;
+    }
+
+    /**
+     * The TV's home screen after a reinstall over a version that recorded only the list: off, it answers no query, so
+     * what we turned off comes back on first (never Google TV's setup app) and the switch turns it off again. null when
+     * nothing of ours is off or no home screen is among it.
+     */
+    private static String turnedOffHome(Adb adb, JSONObject s) throws IOException {
+        if (FREE.equals(s.optString("mode"))) return null;
+        Set<String> earlier = recorded(adb);
+        earlier.retainAll(packages(adb, "-d"));
+        for (String pkg : sorted(earlier)) if (!pkg.equals(GOOGLE_SETUP)) adb.shell("pm enable " + pkg);
+        String home = earlier.isEmpty() ? "" : homeAmong(adb, earlier);
+        return home.isEmpty() ? null : home;
+    }
+
+    private static String homeAmong(Adb adb, Set<String> pkgs) throws IOException {
+        Set<String> notHomes = new HashSet<>(Arrays.asList(DEBLOAT));
+        notHomes.remove(HTC_HOME);   // the one on that list that is a TV's home screen
+        notHomes.add(GOOGLE_SETUP);
+        return OriginalRecord.homeAmong(adb.shell("cmd package query-activities --brief --user 0"
+                + " -a android.intent.action.MAIN -c android.intent.category.HOME"), pkgs, packageOf(GOOGLE_HOME), notHomes);
     }
 
     /**
@@ -1245,6 +1300,7 @@ final class HomeMode {
             try (Adb adb = Adb.connect(app, 10_000, null)) {
                 boolean ours = homeHolder(adb).contains(PKG);
                 if (!ours && (!FREE.equals(s.optString("mode")) || s.optBoolean("homeReverted"))) return;
+                adopt(app, adb, s);   // Clear data in Free My TV mode leaves Home with us and no state file
                 String home = originalHome(s);
                 List<String> keptOff = stringList(s, "keptOff");
                 if (!restoreHome(adb, home)) {
@@ -1275,7 +1331,7 @@ final class HomeMode {
                         stillOff.add(pkg);
                     }
                 }
-                record(adb, stillOff);
+                record(adb, stillOff, Collections.emptySet());
                 // The screensaver first: if that fails, the revert isn't marked done and the next try does it again.
                 restoreScreensaver(adb, s);
                 wakeWatch(adb, false);
@@ -1381,7 +1437,7 @@ final class HomeMode {
                 // person turned it off (their launcher needs that), so it's theirs and Original leaves it off.
                 String googleHome = packageOf(GOOGLE_HOME);
                 boolean theirs = !googleHome.equals(homePkg) && disabledNow.contains(googleHome)
-                        && !disabled.contains(googleHome) && !keptOff.contains(googleHome);
+                        && !recorded(adb).contains(googleHome) && !disabled.contains(googleHome) && !keptOff.contains(googleHome);
                 if (theirs) keptOff.add(googleHome);
                 Set<String> candidates = new HashSet<>();
                 for (String pkg : wanted) {
@@ -1412,6 +1468,12 @@ final class HomeMode {
                         disabledNow.remove(HTC_HOME);
                     }
                 }
+                Set<String> going = new HashSet<>(candidates);
+                going.removeAll(needed);
+                going.removeAll(owners);
+                going.removeAll(wait);
+                going.removeAll(disabledNow);
+                if (!going.isEmpty()) record(adb, disabled, going);
                 boolean setupOn = present.contains(GOOGLE_SETUP) && !disabledNow.contains(GOOGLE_SETUP)
                         && s.optBoolean("setupHome", true);
                 for (String pkg : order) {
@@ -1469,8 +1531,9 @@ final class HomeMode {
                 } else if (!Config.SCREENSAVER && !reverted && (savers.contains(DREAM) || savers.contains(OTHER_DREAM))) {
                     restoreScreensaver(adb, s);   // screensaver=false since the switch: the TV's own again
                 }
-                record(adb, disabled);
+                record(adb, disabled, Collections.emptySet());
                 JSONObject latest = state(app);
+                if (latest.has("originalHome")) recordOriginal(adb, latest);   // switched by a version that kept only the list
                 latest.put("disabled", new JSONArray(sorted(disabled)));
                 if (theirs) latest.put("keptOff", new JSONArray(keptOff));
                 save(app, latest);
@@ -1775,32 +1838,19 @@ final class HomeMode {
      * answers the Home button. Treat that as launcherx, or it stays on and "original" restores the recovery screen.
      */
     private static String realHome(String home) {
-        return home.startsWith(GOOGLE_SETUP + "/") ? GOOGLE_HOME : safeComponent(home);
+        return home.startsWith(GOOGLE_SETUP + "/") ? GOOGLE_HOME : OriginalRecord.safeComponent(home);
     }
 
     private static String originalDream(JSONObject s) {
-        return safeComponent(s.optString("originalDream", ""));
-    }
-
-    // Nested classes ("Outer$Inner") are valid; every shell command that takes one quotes it, so $ stays literal.
-    private static final Pattern COMPONENT = Pattern.compile("[A-Za-z][\\w.]*/[\\w.$]+");
-
-    private static String safeComponent(String component) {
-        return COMPONENT.matcher(component).matches() ? component : "";
-    }
-
-    private static String safeComponents(String components) {
-        for (String one : components.split(",")) {
-            if (safeComponent(one).isEmpty()) return "";
-        }
-        return components;
+        return OriginalRecord.safeComponent(s.optString("originalDream", ""));
     }
 
     private static void restoreScreensaver(Adb adb, JSONObject s) throws IOException {
         // screensaver=false: the TV kept its own, so only ours (set before that) gives way, not one picked meanwhile.
         // Fire TV: Free My TV mode never sets ours there (nor records Amazon's), so Original only undoes an old version's.
-        if ((!Config.SCREENSAVER || AMAZON) && !adb.shell("settings get secure screensaver_components").contains(PKG + "/")) return;
-        String saver = safeComponents(s.optString("originalScreensaver", ""));
+        // Never recorded (a list from an older version): one that isn't ours stays too.
+        if ((!Config.SCREENSAVER || AMAZON || !s.has("originalScreensaver")) && !adb.shell("settings get secure screensaver_components").contains(PKG + "/")) return;
+        String saver = OriginalRecord.safeComponents(s.optString("originalScreensaver", ""));
         if (saver.isEmpty()) adb.shell("settings delete secure screensaver_components");
         else adb.shell("settings put secure screensaver_components '" + saver + "'");
     }
@@ -1808,7 +1858,7 @@ final class HomeMode {
     /** The system's default screensaver ("package/service"), or "". */
     private static String defaultDream(Adb adb) throws IOException {
         String d = adb.shell("settings get secure screensaver_default_component").trim();
-        return d.contains("/") && !d.startsWith(PKG + "/") ? safeComponent(d) : "";
+        return d.contains("/") && !d.startsWith(PKG + "/") ? OriginalRecord.safeComponent(d) : "";
     }
 
     /** The recorded home screen or Google TV's: both stay on while Google TV's setup app is on, and after a revert. */
@@ -2069,15 +2119,47 @@ final class HomeMode {
      */
     private static final String RECORD = "free_my_tv_disabled";
 
-    private static Set<String> recorded(Adb adb) {
-        Set<String> out = new HashSet<>();
+    /** Beside the list, what was there before the switch (OriginalRecord): written before anything goes off. */
+    private static final String ORIGINAL_RECORD = "free_my_tv_original";
+
+    /**
+     * Whether something a switch changed is still recorded in the TV's settings: then *Original* has work to do even
+     * when the state file says original (after an uninstall or Clear data, or an Original that partly worked). Read
+     * without ADB: Android lets any app read a global setting that isn't one of its own. Not on Fire TV, where the
+     * state alone gives the Home button back.
+     */
+    static boolean pending(Context c) {
+        if (AMAZON) return false;
         try {
-            String v = adb.shell("settings get global " + RECORD).trim();
-            if (!v.isEmpty() && !v.equals("null")) for (String pkg : v.split(",")) if (pkg.matches("[\\w.]+")) out.add(pkg);
-        } catch (IOException e) {
+            return OriginalRecord.pending(android.provider.Settings.Global.getString(c.getContentResolver(), RECORD),
+                    android.provider.Settings.Global.getString(c.getContentResolver(), ORIGINAL_RECORD));
+        } catch (RuntimeException e) {
             AppLog.w("could not read the record of what we turned off: " + e.getMessage());
+            return false;
         }
-        return out;
+    }
+
+    /** With no original recorded in the state file (a reinstall, Clear data), takes the TV's record of it, into {@code s} too. */
+    private static boolean adopt(Context c, Adb adb, JSONObject s) throws IOException, JSONException {
+        if (s.has("originalHome")) return false;
+        OriginalRecord r = OriginalRecord.read(adb.shell("settings get global " + ORIGINAL_RECORD));
+        if (r == null) return false;
+        JSONObject latest = state(c);
+        for (JSONObject one : new JSONObject[] {s, latest}) {
+            one.put("originalHome", r.home).put("originalDream", r.dream).put("originalScreensaver", r.saver)
+                    .put("originalJmHome", r.jm);
+        }
+        save(c, latest);
+        return true;
+    }
+
+    private static void recordOriginal(Adb adb, JSONObject s) throws IOException {
+        adb.shell("settings put global " + ORIGINAL_RECORD + " '" + OriginalRecord.write(s.optString("originalHome", ""),
+                s.optString("originalDream", ""), s.optString("originalScreensaver", ""), s.optString("originalJmHome", "")) + "'");
+    }
+
+    private static Set<String> recorded(Adb adb) throws IOException {
+        return OriginalRecord.packages(adb.shell("settings get global " + RECORD));
     }
 
     /**
@@ -2107,14 +2189,23 @@ final class HomeMode {
         return stuck;
     }
 
-    private static void record(Adb adb, Set<String> disabled) {
-        List<String> list = new ArrayList<>();
-        for (String pkg : sorted(disabled)) if (pkg.matches("[\\w.]+")) list.add(pkg);
+    /**
+     * Writes the list: {@code disabled} and what it already had, minus those back on, plus {@code going}, the ones about
+     * to go off (written first, so a switch cut short leaves none unrecorded). A read that fails leaves it as it was.
+     * Whether it ended empty.
+     */
+    private static boolean record(Adb adb, Set<String> disabled, Set<String> going) {
         try {
+            Set<String> offNow = OriginalRecord.offNow(adb.shell("pm list packages -d && echo checked"));
+            Set<String> list = OriginalRecord.keep(disabled, recorded(adb), offNow);
+            list.addAll(going);
+            list.removeIf(pkg -> !pkg.matches("[\\w.]+"));
             adb.shell(list.isEmpty() ? "settings delete global " + RECORD
-                    : "settings put global " + RECORD + " " + String.join(",", list));
+                    : "settings put global " + RECORD + " " + String.join(",", sorted(list)));
+            return list.isEmpty();
         } catch (IOException e) {
             AppLog.w("could not save the record of what we turned off: " + e.getMessage());
+            return false;
         }
     }
 

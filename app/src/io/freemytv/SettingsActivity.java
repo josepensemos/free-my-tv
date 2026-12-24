@@ -3112,9 +3112,10 @@ public class SettingsActivity extends Activity {
             if (tellWhy()) return;
             if (screen == HOME_CHOICE) {
                 boolean wantFree = focus == 0;
-                // Free My TV again while a launcher they installed holds Home: the switch takes it back.
+                // Free My TV again while a launcher they installed holds Home: the switch takes it back. Original again
+                // while the TV's settings say something of ours is still off (a reinstall, or it partly worked).
                 boolean already = wantFree ? freeActive() && !homeTaken
-                        : HomeMode.ORIGINAL.equals(state.optString("mode", HomeMode.ORIGINAL));
+                        : HomeMode.ORIGINAL.equals(state.optString("mode", HomeMode.ORIGINAL)) && !HomeMode.pending(c);
                 // Fire TV's switch needs no ADB (the key service and the state file, #539): never this dialog there.
                 if (!already && !busy() && !HomeMode.AMAZON && !debuggingOn(c)) {
                     // Both ways go through the TV's own debugging: with it off the switch can only fail.

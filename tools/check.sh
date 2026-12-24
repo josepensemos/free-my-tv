@@ -25,6 +25,7 @@ if [ "$what" = all ] || [ "$what" = android ]; then
   bash tools/test-net.sh
   bash tools/test-volume.sh
   bash tools/test-choice.sh
+  bash tools/test-original.sh
   bash tools/test-cec.sh
   bash tools/test-backup.sh
   bash tools/test-boot-home.sh

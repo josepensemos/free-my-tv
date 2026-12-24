@@ -287,7 +287,7 @@ The TV talks to your server directly on your network. If the server can't be rea
 
 On the TV: *Free My TV* → *Home Screen* → *Original*. The factory home screen, screensaver and every app come back exactly as they were. If the new home screen ever crashes three times in five minutes, it switches back by itself.
 
-To remove it for good, switch to *Original* first, then uninstall *Free My TV* (Settings → Apps). Uninstalled it while it was on? Install it again and pick *Original*: the list of what it turned off is kept in the TV's settings, so everything comes back.
+To remove it for good, switch to *Original* first, then uninstall *Free My TV* (Settings → Apps). Uninstalled it while it was on? Install it again and pick *Original*: what it turned off, and the home screen and screensaver you had, are kept in the TV's settings, so everything comes back. (If an older version turned it on, the screensaver goes back to the TV's default.) If something didn't come back, pick *Original* again.
 
 If neither Home nor *Free My TV* opens any more (something turned the app off, say), a computer brings the TV's own home screen back. The first command lists what is off; turn on the ones it shows, the setup app (`setupwraith`) last:
 ```bash

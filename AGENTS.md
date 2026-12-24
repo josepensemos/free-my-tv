@@ -358,8 +358,12 @@ HDMI (Chromecast with Google TV, Google TV Streamer, onn 4K, NVIDIA Shield). Set
 The onn 4K Streaming Box (Amlogic S905Y4, Google TV 14 tested) ships no promo apps of its own, so `DEBLOAT` has no onn
 entries; its system pieces are in `PROTECTED`. USB debugging opens ADB on 5555 there, as the app needs.
 
-**Uninstalled while in Free My TV mode?** The apps it turned off stay off. Bring them back with
-`adb shell pm enable <package>` (the `DEBLOAT` list and the stock home screen), then
+**Uninstalled while in Free My TV mode?** (or its data cleared) The apps it turned off stay off. Install it again and
+pick *Original*: the TV's settings keep the list (`free_my_tv_disabled`) and the home screen, screensaver and JmLauncher
+property from before the switch (`free_my_tv_original`; versions before it kept only the list), and `HomeMode.pending`
+lets *Original* run while either is there. Only what is back on leaves the list (`HomeMode.record`, `OriginalRecord`).
+Without the app, by hand: `adb shell settings get global free_my_tv_disabled` lists them,
+`adb shell pm enable <package>` brings each back (the stock home screen first, `setupwraith` last), then
 `adb shell cmd package set-home-activity <stock home activity>` and
 `adb shell settings put secure screensaver_components <stock screensaver>`. On an HY300 with JmLauncher, also
 `adb shell setprop persist.sys.home.selectpkg ''`. On TCL, an older version may also have turned off
