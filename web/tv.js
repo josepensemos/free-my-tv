@@ -892,8 +892,11 @@ var TV = (function () {
     /** Tizen 2.3 and 2.4 don't trust Let's Encrypt's root: what only answers under it isn't offered. */
     oldRoots: tizen2,
 
-    /** Old certificate stores, webOS 1 to 3's too: where getMeteo in data.js may fall back to plain http. */
-    meteoOverHttp: !!(tizen2 || oldWebos),
+    /**
+     * Old certificate stores, webOS 1 to 3's too (1 and 2 are WebKit, with no Chrome/ in the user agent): where getMeteo
+     * in data.js may fall back to plain http.
+     */
+    meteoOverHttp: !!(tizen2 || oldWebos || (webos && !chrome)),
 
     /**
      * Whether an app can open the TV's settings. Not on Tizen 2 (a 2016 KU6300): the "settings" request and

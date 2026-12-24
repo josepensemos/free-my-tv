@@ -15,4 +15,5 @@ var veil = sky.indexOf('class="veil"');
 });
 assert.ok(/#sky \.veil \{[^}]*\bopacity: 0;/.test(css), 'no photo, no veil');
 assert.ok(/#sky canvas\.on ~ \.veil \{[^}]*\bopacity: 1;/.test(css), 'a photo turns the veil on');
+assert.ok(/\.layered #sky canvas, \.layered #sky \.veil \{[^}]*\btransition: opacity 0\.8s !important;/.test(css), 'webOS 3 fades the veil with the photo');
 console.log('WebSkyTest: ok');

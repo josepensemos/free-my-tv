@@ -978,6 +978,7 @@ final class HomeMode {
             busy(c, Capabilities.screensaver(c) ? Ui.tr("Switching the home screen and screensaver…")
                     : Ui.tr("Switching the home screen…"));
             Watchdog.clear(c);
+            Set<String> offNow = offNow(adb);   // before anything changes too: it can fail
             recordOriginal(adb, state(c));   // before anything changes: an uninstall erases the state file
             check(adb.shell("cmd package set-home-activity " + HOME_ACTIVITY), "Success",
                     Ui.tr("Android didn't accept the new home screen"));
@@ -993,7 +994,6 @@ final class HomeMode {
             Set<String> keptOff = new HashSet<>(stringList(state(c), "keptOff"));
             // Off now and not on our list: the person turned it off, unless an earlier install of Free My TV did (its
             // list lives in the TV's settings too, since an uninstall erases our state file).
-            Set<String> offNow = packages(adb, "-d");
             // A reinstall starts from a fresh state: only the TV's record knows what an older version turned off that's
             // no longer on the list. One that won't turn on stays recorded, so Original tries again.
             disabled.addAll(offTheList(adb, ours, offNow, packageOf(home)));
@@ -1104,7 +1104,7 @@ final class HomeMode {
             if (wasFree) for (String pkg : targets(home, originalDream(s), true)) {
                 if (!Arrays.asList(DEBLOAT).contains(pkg) && !Arrays.asList(ASSISTANT).contains(pkg)) more.add(pkg);
             }
-            Set<String> offNow = packages(adb, "-d");
+            Set<String> offNow = offNow(adb);
             Set<String> toEnable = OriginalRecord.toEnable(disabled, recorded, offNow, new HashSet<>(stringList(s, "keptOff")), more);
             Set<String> present = packages(adb, "");
             if (present.isEmpty()) throw new IOException("pm list packages: no answer");   // nothing would come back, unsaid
@@ -1135,7 +1135,9 @@ final class HomeMode {
             }
             boolean homeOk = restoreHome(adb, home);
             // The TV's home screen still off (another launcher may answer HOME): not back, and the setup app waits for it.
-            for (String pkg : failed) if (tvHome(pkg, packageOf(home))) homeOk = false;
+            // Google TV's counts too, unless the one recorded is the TV's own and on (not a launcher the person installed).
+            if (failed.contains(packageOf(home))
+                    || failed.contains(packageOf(GOOGLE_HOME)) && !systemHomeOn(adb, originalHome(s))) homeOk = false;
             if (hasJm(adb) && !setJmHome(adb, s.optString("originalJmHome", ""))) homeOk = false;
             if (setupBack) {
                 if (homeOk && adb.shell("pm enable " + GOOGLE_SETUP).contains("new state: enabled")) {
@@ -1236,7 +1238,7 @@ final class HomeMode {
         if (adb.shell("pm path " + packageOf(GOOGLE_HOME)).contains("package:")) return null;
         Set<String> earlier = recorded(adb);
         earlier.addAll(stringList(s, "disabled"));
-        earlier.retainAll(packages(adb, "-d"));
+        earlier.retainAll(offNow(adb));
         return earlier.isEmpty() ? stockHome(adb) : null;
     }
 
@@ -1248,7 +1250,7 @@ final class HomeMode {
     private static String turnedOffHome(Adb adb, JSONObject s) throws IOException {
         if (FREE.equals(s.optString("mode"))) return null;
         Set<String> earlier = recorded(adb);
-        earlier.retainAll(packages(adb, "-d"));
+        earlier.retainAll(offNow(adb));
         for (String pkg : sorted(earlier)) if (!pkg.equals(GOOGLE_SETUP)) adb.shell("pm enable " + pkg);
         String home = earlier.isEmpty() ? "" : homeAmong(adb, earlier);
         return home.isEmpty() ? null : home;
@@ -1880,6 +1882,18 @@ final class HomeMode {
             if (line.startsWith("package:")) out.add(line.substring(8));
         }
         return out;
+    }
+
+    /** The packages off now. An error when the answer didn't finish: it must not read as "nothing is off". */
+    private static Set<String> offNow(Adb adb) throws IOException {
+        Set<String> off = OriginalRecord.offNow(adb.shell("pm list packages -d && echo checked"));
+        if (off == null) throw new IOException("pm list packages -d: no answer");
+        return off;
+    }
+
+    /** Whether this home screen is one of the TV's own apps and on; never Android's bare "fallback home". */
+    private static boolean systemHomeOn(Adb adb, String home) throws IOException {
+        return !home.contains("FallbackHome") && packages(adb, "-s -e").contains(packageOf(home));
     }
 
     private static Adb connect(Context c, JSONObject s) throws IOException {

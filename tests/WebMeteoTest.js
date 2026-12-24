@@ -9,6 +9,7 @@ var TVS = {
   'a new LG': {webos: true, agent: 'Mozilla/5.0 (Web0S; Linux/SmartTV) AppleWebKit/537.36 Chrome/108.0', memory: 2},
   'webOS 4': {webos: true, agent: 'Mozilla/5.0 (Web0S; Linux/SmartTV) AppleWebKit/537.36 Chrome/53.0'},
   'webOS 3': {webos: true, agent: 'Mozilla/5.0 (Web0S; Linux/SmartTV) AppleWebKit/537.36 Chrome/38.0'},
+  'webOS 2': {webos: true, agent: 'Mozilla/5.0 (Web0S; Linux/SmartTV) AppleWebKit/538.2 (KHTML, like Gecko) Large Screen WebAppManager Safari/538.2'},
   'a new Samsung': {agent: 'Mozilla/5.0 (SMART-TV; Linux; Tizen 9.0) AppleWebKit/537.36 Chrome/120.0', memory: 2},
   'Tizen 2.4': {agent: 'Mozilla/5.0 (SMART-TV; Linux; Tizen 2.4.0) AppleWebKit/538.1'}
 };
@@ -17,7 +18,7 @@ var TVS = {
  * web/tv.js and web/data.js on a TV, searching a city: https answers as `https` says ('error', or a status, 0 too) and
  * http answers 200.
  */
-function search(name, https) {
+function search(name, https, seen) {
   var tv = TVS[name], asked = [], reported;
   function XHR() {}
   XHR.prototype.open = function (method, url) { this.url = url; };
@@ -46,6 +47,7 @@ function search(name, https) {
   ['tv.js', 'data.js'].forEach(function (file) {
     vm.runInNewContext(fs.readFileSync(path.join(__dirname, '..', 'web', file), 'utf8'), sandbox, {filename: 'web/' + file});
   });
+  if (seen) seen(sandbox.TV);
   sandbox.Data.findCity('Lisbon', function (err) { reported = err ? err.message : 'ok'; });
   return asked.join() + ' ' + reported;
 }
@@ -61,12 +63,14 @@ function expect(actual, want, label) {
   expect(search(name, 'error'), 'https no connection', name + ': a network error stays on https');
   expect(search(name, 0), 'https HTTP 0', name + ': status 0 stays on https');
 });
-['Tizen 2.4', 'webOS 3'].forEach(function (name) {
+['Tizen 2.4', 'webOS 3', 'webOS 2'].forEach(function (name) {
   expect(search(name, 'error'), 'https,http ok', name + ': a certificate it does not trust goes to http');
   expect(search(name, 0), 'https,http ok', name + ': status 0 goes to http');
 });
 Object.keys(TVS).forEach(function (name) {
-  expect(search(name, 200), 'https ok', name + ': https answered, no http');
+  expect(search(name, 200, function (tv) {
+    expect(!!tv.oldRoots, name === 'Tizen 2.4', name + ': oldRoots only on Tizen 2');
+  }), 'https ok', name + ': https answered, no http');
   expect(search(name, 500), 'https HTTP 500', name + ': HTTP 500 is not retried');
 });
 
