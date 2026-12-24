@@ -41,11 +41,58 @@ final class HomeData {
     private static final String CURRENCY = Place.currency();
     /** Binance has no pairs in some currencies (INR...) and then refuses the whole request: prices go in dollars instead. */
     private static volatile boolean inDollars;
+    /**
+     * A currency Binance lists no pairs in (COP, MXN...): the coins are fetched in USDT and converted with the local
+     * USDT pair (USDTCOP), which also gives the dollar card its rate. Dollars only when that pair is missing too.
+     */
+    private static volatile boolean inFx;
 
     /** Binance quotes dollars as USDT. */
     private static String quote() {
-        return CURRENCY.equals("USD") || inDollars ? "USDT" : CURRENCY;
+        return CURRENCY.equals("USD") || inFx || inDollars ? "USDT" : CURRENCY;
     }
+
+    /** The pair that turns USDT into the local currency (USDTCOP for Colombia). */
+    private static String fxSymbol() { return "USDT" + CURRENCY; }
+
+    /** Home Settings asked for this coin row in dollars (never the dollar row). */
+    private static boolean wantsUsd(int i) {
+        return i < 3 && "USD".equals(Prefs.coinUnit(i));
+    }
+
+    /** The coin rows asked for in dollars, one bit each. */
+    private static int wanted() {
+        return (wantsUsd(0) ? 1 : 0) | (wantsUsd(1) ? 2 : 0) | (wantsUsd(2) ? 4 : 0);
+    }
+
+    /**
+     * Whether a coin row can be in dollars on its own: not where the whole card is in dollars already (the TV's
+     * currency, or one Binance lists no pairs in), where it would change nothing (#486).
+     */
+    static boolean dollarsApart(Context c) {
+        get(c);   // inDollars comes from the cache
+        return !CURRENCY.equals("USD") && !inDollars;
+    }
+
+    /** True when the coin row's own unit is dollars (Binance's USDT) and the card's isn't. */
+    static boolean unitUsd(int i) {
+        return wantsUsd(i) && !CURRENCY.equals("USD") && !inDollars;
+    }
+
+    /** The rows in dollars ("U.." is Bitcoin alone); empty when none is, so the cache's key stays the one from before. */
+    private static String units() {
+        if (!unitUsd(0) && !unitUsd(1) && !unitUsd(2)) return "";
+        StringBuilder units = new StringBuilder();
+        for (int i = 0; i < 3; i++) units.append(unitUsd(i) ? 'U' : '.');
+        return units.toString();
+    }
+
+    /** The currency, the fallback mode and the rows' units: a cached body from another one must be fetched again,
+     *  not shown. */
+    private static String currencyKey() {
+        return CURRENCY + (inFx ? "#fx" : inDollars ? "#usd" : "") + units();
+    }
+
     // Both forecasts in one answer, the next 48 hours and today plus 5 days: Home Settings → Forecast switches without
     // asking again, and offline too.
     private static final String WEATHER_QUERY = "&current=temperature_2m,weather_code,is_day&daily=temperature_2m_max,temperature_2m_min,sunrise,sunset,weather_code"
@@ -61,33 +108,61 @@ final class HomeData {
     private static final long PRICES_EVERY = 5 * 60_000L, WEATHER_EVERY = 30 * 60_000L;
     interface Listener { void onData(); }
 
-    /** BTC, ETH and SOL; in Brazilian reais also the dollar (USDT/BRL), which Binance doesn't list for most currencies. */
+    /** BTC, ETH and SOL; in Brazilian reais or converted from USDT, also the dollar (USDT in local currency). */
     static int coinCount() {
         return Prefs.quotes() ? active().length : 0;
     }
 
+    /** The dollar card shows the USDT rate when there is one to show (reais, or a currency converted from USDT). */
+    static boolean dollarRow() {
+        return !inDollars && (CURRENCY.equals("BRL") || inFx);
+    }
+
     private static volatile int[] activeCoins;
     private static volatile int activeVersion = -1;
-    private static volatile boolean activeInDollars;
+    private static volatile boolean activeInDollars, activeInFx;
 
     /** Indexes in COINS of the coins the user has on (and that Binance lists in this currency). */
     static int[] active() {
         int[] a = activeCoins;
-        boolean dollars = inDollars;
-        if (a != null && activeVersion == Prefs.version && activeInDollars == dollars) return a;
+        boolean dollars = inDollars, fx = inFx;
+        if (a != null && activeVersion == Prefs.version && activeInDollars == dollars && activeInFx == fx) return a;
         int n = 0;
         int[] tmp = new int[COINS.length];
-        // The dollar only in reais, not in dollars: USDTUSDT isn't a pair, and Binance would refuse the whole request.
-        for (int i = 0; i < COINS.length; i++) if (Prefs.coin(i) && (i < 3 || CURRENCY.equals("BRL") && !dollars)) tmp[n++] = i;
+        // The dollar only where there's a rate for it, not in dollars: USDTUSDT isn't a pair, and Binance would
+        // refuse the whole request.
+        boolean dollar = dollarRow();
+        for (int i = 0; i < COINS.length; i++) if (Prefs.coin(i) && (i < 3 || dollar)) tmp[n++] = i;
         a = java.util.Arrays.copyOf(tmp, n);
         activeCoins = a;
         activeVersion = Prefs.version;
         activeInDollars = dollars;
+        activeInFx = fx;
         return a;
+    }
+
+    /** The units (`wanted`) the numbers in memory were asked in. */
+    private int heldUnits;
+
+    /**
+     * A row whose unit changed (Home Settings; on Android 11 to 12L the screensaver hears of it in another process)
+     * holds a number in the other unit: it goes until the new one comes, and never shows under the wrong symbol.
+     */
+    private void checkUnits() {
+        int now = wanted(), changed = now ^ heldUnits;
+        if (changed == 0) return;
+        heldUnits = now;
+        for (int k = 0; k < 3; k++) {
+            if ((changed >> k & 1) == 0) continue;
+            prices[k] = Double.NaN;
+            changes[k] = Double.NaN;
+        }
+        pricesAt = 0;
     }
 
     /** Settings changed (city, coins): fetch again now. */
     void settingsChanged() {
+        checkUnits();
         pricesAt = 0;
         weatherAt = 0;
         pricesFailedAt = 0;
@@ -96,6 +171,21 @@ final class HomeData {
 
     static String coinName(int i) {
         return i == 3 ? Ui.tr("Dollar") : COIN_NAMES[i];
+    }
+
+    /** 0 = raining now, > 0 = hours until the next rain, -1 = none in the next hours. */
+    static int rainInHours(Weather w, long now) {
+        if (isRain(w.code)) return 0;
+        for (int i = 0; i < w.hourCode.size() && i < w.hours.size(); i++) {
+            if (!isRain(w.hourCode.get(i))) continue;
+            return Math.max(1, Math.round((w.hours.get(i) - now) / 3_600_000f));
+        }
+        return -1;
+    }
+
+    /** WMO drizzle, rain, showers and thunderstorms (snow is not rain). */
+    private static boolean isRain(int code) {
+        return (code >= 51 && code <= 67) || (code >= 80 && code <= 82) || code >= 95;
     }
 
     /**
@@ -110,7 +200,14 @@ final class HomeData {
     private static String pricesPath() {
         StringBuilder symbols = new StringBuilder();
         int[] coins = active();
-        for (int i = 0; i < coins.length; i++) symbols.append(i == 0 ? "" : ",").append("%22").append(COINS[coins[i]]).append(quote()).append("%22");
+        for (int i = 0; i < coins.length; i++) {
+            if (inFx && coins[i] == 3) continue;   // the USDT rate below is the dollar's price
+            // A row with its own unit in dollars quotes the USDT pair, the one pair every coin lists everywhere;
+            // the others quote the card's currency as before.
+            symbols.append(symbols.length() == 0 ? "" : ",").append("%22").append(COINS[coins[i]])
+                    .append(unitUsd(coins[i]) ? "USDT" : quote()).append("%22");
+        }
+        if (inFx) symbols.append(symbols.length() == 0 ? "" : ",").append("%22").append(fxSymbol()).append("%22");
         return "/api/v3/ticker/24hr?type=MINI&symbols=%5B" + symbols + "%5D";
     }
 
@@ -176,8 +273,10 @@ final class HomeData {
     private HomeData(Context c) {
         cache = c.getSharedPreferences("homedata", Context.MODE_PRIVATE);
         inDollars = CURRENCY.equals(cache.getString("dollarsFor", ""));
+        inFx = !inDollars && CURRENCY.equals(cache.getString("fxFor", ""));
+        heldUnits = wanted();   // the cache below is for these units, or isn't read
         try {
-            if (Prefs.quotes()) {
+            if (Prefs.quotes() && currencyKey().equals(cache.getString("pricesFor", ""))) {
                 String p = cache.getString("prices", null);
                 if (p != null) parsePrices(p);
                 pricesAt = cache.getLong("pricesAt", 0);
@@ -212,6 +311,7 @@ final class HomeData {
 
     /** Fetches whatever is stale. The screen calls this when it appears and every minute while it's visible. */
     void refreshIfStale() {
+        checkUnits();
         long now = System.currentTimeMillis();
         // A negative age (the TV's clock went back) counts as stale: otherwise the data would freeze.
         if (!fetchingPrices && coinCount() > 0 && (now - pricesAt > PRICES_EVERY || now < pricesAt) && !failedRecently(pricesFailedAt, now)) {
@@ -219,24 +319,38 @@ final class HomeData {
             io.execute(() -> {
                 try {
                     String body;
-                    try {
-                        body = getPrices();
-                    } catch (IOException e) {
-                        if (inDollars || CURRENCY.equals("USD") || !"HTTP 400".equals(e.getMessage())) throw e;
-                        inDollars = true;
-                        cache.edit().putString("dollarsFor", CURRENCY).apply();
-                        AppLog.w("prices: Binance has no " + CURRENCY + " pairs, using dollars");
-                        body = getPrices();
+                    int asked = wanted();
+                    // Binance refuses the whole request for a currency it lists no pairs in (HTTP 400): the coins are
+                    // fetched in USDT and converted with USDT<currency> first, and only in dollars when that's missing too.
+                    while (true) {
+                        try {
+                            body = getPrices();
+                            break;
+                        } catch (IOException e) {
+                            if (inDollars || CURRENCY.equals("USD") || !"HTTP 400".equals(e.getMessage())) throw e;
+                            if (!inFx) {
+                                inFx = true;
+                                AppLog.w("prices: no " + CURRENCY + " pairs, converting from USDT (" + fxSymbol() + ")");
+                            } else {
+                                inFx = false;   // dollars: the next request no longer asks for USDT<currency>
+                                inDollars = true;
+                                cache.edit().putString("dollarsFor", CURRENCY).apply();
+                                AppLog.w("prices: no " + CURRENCY + " or " + fxSymbol() + " pairs, using dollars");
+                            }
+                        }
                     }
-                    if (!inDollars && !CURRENCY.equals("USD") && halted(body, System.currentTimeMillis())) {
+                    if (!inDollars && !inFx && !CURRENCY.equals("USD") && halted(body, System.currentTimeMillis())) {
                         // Not saved, unlike a currency Binance doesn't list: the market may open again (next start).
                         inDollars = true;
                         AppLog.w("prices: Binance has halted its " + CURRENCY + " pairs, using dollars");
                         body = getPrices();
                     }
                     parsePrices(body);
-                    pricesAt = System.currentTimeMillis();
-                    cache.edit().putString("prices", body).putLong("pricesAt", pricesAt).apply();
+                    // A row's unit changed while Binance answered: this answer has its other pair, so ask again.
+                    pricesAt = asked == wanted() ? System.currentTimeMillis() : 0;
+                    cache.edit().putString("prices", body).putLong("pricesAt", pricesAt)
+                            .putString("pricesFor", currencyKey())
+                            .putString("fxFor", inFx ? CURRENCY : cache.getString("fxFor", "")).apply();
                     notifyListeners();
                 } catch (Exception e) {
                     pricesFailedAt = System.currentTimeMillis();
@@ -294,19 +408,36 @@ final class HomeData {
         JSONArray list = new JSONArray(body);
         String quote = quote();
         int found = 0;
+        double fx = Double.NaN, fxOpen = Double.NaN;
+        boolean[] got = new boolean[COINS.length];
         for (int i = 0; i < list.length(); i++) {
             JSONObject o = list.getJSONObject(i);
             String symbol = o.getString("symbol");
+            if (inFx && symbol.equals(fxSymbol())) {
+                fx = Double.parseDouble(o.optString("lastPrice", o.optString("price", "NaN")));
+                fxOpen = Double.parseDouble(o.optString("openPrice", "NaN"));
+                continue;
+            }
             for (int k = 0; k < COINS.length; k++) {
-                if (!symbol.equals(COINS[k] + quote)) continue;
+                if (!symbol.equals(COINS[k] + (unitUsd(k) ? "USDT" : quote))) continue;
                 found++;
                 double last = Double.parseDouble(o.optString("lastPrice", o.optString("price", "NaN")));
                 double open = Double.parseDouble(o.optString("openPrice", "NaN"));
                 prices[k] = last;
                 changes[k] = open > 0 ? (last - open) / open * 100 : Double.NaN;
+                got[k] = true;
             }
         }
-        if (found == 0) pricesAt = 0;   // cached in another currency (config changed): fetch again
+        if (inFx) {
+            // The coins came in USDT: the local pair turns them into the currency (and is the dollar card's rate).
+            // A row whose own unit is dollars stays at its USDT price: that is the dollars it asks for.
+            if (Double.isNaN(fx) || fx <= 0) throw new Exception("no " + fxSymbol() + " rate");
+            for (int k = 0; k < 3; k++) if (got[k] && !unitUsd(k)) prices[k] *= fx;
+            prices[3] = fx;
+            changes[3] = fxOpen > 0 ? (fx - fxOpen) / fxOpen * 100 : Double.NaN;
+        } else if (found == 0) {
+            pricesAt = 0;   // cached in another currency (config changed): fetch again
+        }
     }
 
     private static Weather parseWeather(String body) throws Exception {
@@ -408,13 +539,17 @@ final class HomeData {
      * Uses the last weather fetched (it moves ~1 min a day); without data, 6:00 and 18:00.
      */
     boolean isNight(long now) {
-        return isNight(Prefs.theme(), now, weather.sunrise, weather.sunset);
+        return isNight(Prefs.theme(), now, weather.sunrise, weather.sunset, Prefs.darkFrom(), Prefs.darkUntil());
     }
 
     /** The same from what it depends on (SleepOverlay gets these in its Intent). */
-    static boolean isNight(String theme, long now, long sunrise, long sunset) {
+    static boolean isNight(String theme, long now, long sunrise, long sunset, int darkFrom, int darkUntil) {
         if (theme.equals("dark")) return true;
         if (theme.equals("light")) return false;
+        if (theme.equals("schedule")) {
+            int m = (int) (Shaders.timeOfDay(now, 0) / 60_000L);
+            return darkFrom <= darkUntil ? m >= darkFrom && m < darkUntil : m >= darkFrom || m < darkUntil;
+        }
         long t = Shaders.timeOfDay(now, 0);
         long rise = Shaders.timeOfDay(sunrise, 6 * 60 * 60_000L);
         long set = Shaders.timeOfDay(sunset, 18 * 60 * 60_000L);
@@ -451,9 +586,17 @@ final class HomeData {
      * symbol and spaces where the language puts them.
      */
     static String brl(double v) {
-        String symbol = currencySymbol();
+        return money(v, currencySymbol());
+    }
+
+    /** A coin row's price in its own unit: dollars where the row says so, the TV's currency elsewhere (#486). */
+    static String coinPrice(int i, double v) {
+        return money(v, unitUsd(i) ? "$" : currencySymbol());
+    }
+
+    private static String money(double v, String symbol) {
         if (Double.isNaN(v)) return symbol + "—";
-        return Ui.once("brl", v, () -> {
+        return Ui.once("money" + symbol, v, () -> {
             DecimalFormat f = (DecimalFormat) NumberFormat.getCurrencyInstance(locale());
             DecimalFormatSymbols s = f.getDecimalFormatSymbols();
             s.setCurrencySymbol(symbol.trim());   // our symbols: ICU would write "US$" outside the US

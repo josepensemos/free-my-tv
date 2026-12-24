@@ -16,13 +16,25 @@ case "$what" in
 esac
 
 if [ "$what" = all ] || [ "$what" = android ]; then
+  bash tools/test-manifest.sh
   ./build.sh
   bash tools/test-remote.sh
   bash tools/test-order.sh
+  bash tools/test-shelf.sh
+  bash tools/test-saver.sh
+  bash tools/test-net.sh
+  bash tools/test-volume.sh
+  bash tools/test-choice.sh
+  bash tools/test-cec.sh
+  bash tools/test-backup.sh
+  bash tools/test-boot-home.sh
+  bash tools/test-cvte.sh
+  bash tools/test-notes.sh
 fi
 
 if [ "$what" = all ] || [ "$what" = web ]; then
   python3 tools/translate.py --check
+  bash tools/test-web.sh
 
   # The generic LG and Samsung packages land where your own build leaves yours (with your city and TMDB key):
   # keep yours and put them back afterwards, so the next install isn't the generic one.

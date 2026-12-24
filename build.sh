@@ -61,6 +61,14 @@ CRYPTO=false; [ "$(prop show_crypto true)" = "true" ] && CRYPTO=true
 ANIMATION=false; [ "$(prop hide_animation false)" = "true" ] && ANIMATION=true
 SAVER=true; [ "$(prop screensaver true)" = "false" ] && SAVER=false
 STREMIO=false; [ "$(prop open_in_stremio false)" = "true" ] && STREMIO=true
+NUVIO=false; [ "$(prop open_in_nuvio false)" = "true" ] && NUVIO=true
+CEC_UNMUTE=false; [ "$(prop cec_unmute false)" = "true" ] && CEC_UNMUTE=true
+LAMPA=false; [ "$(prop open_in_lampa false)" = "true" ] && LAMPA=true
+# kids_picks filters the picks of the LG and Samsung app only (web/data.js): say so, rather than build a Google TV app
+# that someone trusts to be filtered.
+if [ "$(prop kids_picks false | tr 'A-Z' 'a-z')" = "true" ]; then
+  echo "config.properties: kids_picks works on LG and Samsung only for now. This Google TV app's picks are NOT filtered." >&2
+fi
 
 # Servers on your own network (Immich, and the next feature that needs one) often answer in plain HTTP. One rule for
 # all of them: a server given as http:// must be on the local network, and only its host may skip HTTPS
@@ -128,6 +136,7 @@ final class Config {
     static final String CURRENCY = "$CURRENCY";
     static final String TEMPERATURE = "$(prop temperature auto)";
     static final String HIDE_SERVICES = "$(prop hide_services '')";
+    static final String CEC_WAKE = "$(prop cec_wake '')";   // a box behind an HDMI input to wake over CEC ("1.1.0.0")
     static final String THEME = "$(prop theme auto)";
     static final String IMMICH_SERVER = "$(prop immich_server '')";
     static final String HA_URL = "$(prop home_assistant_url '')";
@@ -139,6 +148,9 @@ final class Config {
     static final boolean SCREENSAVER = $SAVER;   // false: the TV keeps its own
     static final boolean GENERIC = $GENERIC;   // built with --generic, as the APK on GitHub's releases (Updates)
     static final boolean OPEN_IN_STREMIO = $STREMIO;
+    static final boolean OPEN_IN_NUVIO = $NUVIO;
+    static final boolean CEC_UNMUTE = $CEC_UNMUTE;   // undo the Mute an Amlogic TV presses on the soundbar as it starts
+    static final boolean OPEN_IN_LAMPA = $LAMPA;
 }
 EOF
 
