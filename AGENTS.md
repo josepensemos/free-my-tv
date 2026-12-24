@@ -68,10 +68,12 @@ before you do it, and let them do the taps on the TV.
 ## Installing it for someone
 
 1. **Ask** for the TV's IP address and their city, if they didn't say.
-2. **Tools:** a JDK 17+, the Android SDK command-line tools (build-tools 34+, platform android-34) and adb. Check
-   what's already there (`java -version`, `$ANDROID_HOME`, `adb version`) and install only what's missing.
-   - macOS: `brew install --cask temurin android-commandlinetools android-platform-tools`, then
-     `sdkmanager "build-tools;34.0.0" "platforms;android-34"`.
+2. **Tools:** JDK 17 (newer ones can fail to build), the Android SDK command-line tools (build-tools 34+, platform
+   android-34) and adb. Check what's already there (`java -version`, `$ANDROID_HOME`, `adb version`) and install only
+   what's missing.
+   - macOS: `brew install --cask temurin@17 android-commandlinetools android-platform-tools`, then
+     `sdkmanager "build-tools;34.0.0" "platforms;android-34"`. With a newer JDK installed too,
+     `export JAVA_HOME=$(/usr/libexec/java_home -v 17)` before `./build.sh`.
    - Linux: OpenJDK 17, Android's command-line tools and adb from the package manager, then the same `sdkmanager` line.
    - Windows: Git Bash (what Claude Code runs there; `build.sh` handles it) or WSL, then as on Linux.
 3. **Settings:** run `./build.sh` once; it creates `config.properties`. Fill in `latitude` and `longitude` (decimal
@@ -1030,8 +1032,10 @@ To end it at once: `adb shell pkill -f 'freemytv-volum[e]'` and `adb shell rm -f
   back to `InterVariable.ttf` where WOFF2 isn't known (#477). Without Intl, `toLocaleDateString` ignores its options and
   writes the whole date, so `strings.js` takes weekday and month names from the catalogues there (`I18N.dateNames` in
   data.js: `weekday|`, `month|` and `monthday|` keys, the last in the form next to a day). Tizen 2.3 and 2.4 don't
-  trust Let's Encrypt's ISRG root, so Open-Meteo falls back to plain http there (`getMeteo`; only coordinates and the
-  forecast go in the clear). On Tizen 2.3 (2015) Netflix, YouTube and Amazon are native apps whose ids start with a
+  trust Let's Encrypt's ISRG root, so Open-Meteo falls back to plain http there, and on webOS 1 to 3, whose certificate
+  store is as old (not checked on a TV); every other TV stays on https (`getMeteo`; only the coordinates, the forecast
+  and a typed city name go in the clear).
+  On Tizen 2.3 (2015) Netflix, YouTube and Amazon are native apps whose ids start with a
   number (`11101200001.Netflix`, `111299001912.YouTube`, `111299001578.Amazon_Video`, listed as "Amazon Video"):
   `tizen.application.launch` doesn't open them, the TV's DIAL server does (`POST http://127.0.0.1:8001/ws/apps/<name>`,
   `dialLaunch`). On Tizen 3 and 4 (2017 and 2018) `launch` answers success for Netflix and it stays black (#257); Smart

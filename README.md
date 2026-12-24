@@ -80,11 +80,12 @@ For the picks, add your TMDB key in *Home Settings* → *TMDB key* (below).
 ### The manual way
 
 1. **On the TV**, do step 1 above.
-2. **Tools:** a JDK (17+), the Android SDK command-line tools (build-tools 34, platform android-34) and adb. On a Mac:
+2. **Tools:** JDK 17 (newer ones can fail to build), the Android SDK command-line tools (build-tools 34, platform android-34) and adb. On a Mac:
    ```bash
-   brew install --cask temurin android-commandlinetools android-platform-tools
+   brew install --cask temurin@17 android-commandlinetools android-platform-tools
    sdkmanager "build-tools;34.0.0" "platforms;android-34"
    ```
+   With a newer JDK installed too, run `export JAVA_HOME=$(/usr/libexec/java_home -v 17)` before `./build.sh`.
    On Linux, get OpenJDK 17, Android's command-line tools and adb from your package manager, then run the same `sdkmanager` line. On Windows, use Git Bash (which Claude Code uses there) or WSL.
 3. **Build:**
    ```bash
