@@ -17,3 +17,4 @@ node tests/WebTitleLinkTest.js
 node tests/WebHbbtvTest.js
 node tests/WebReturnTest.js
 node tests/WebMeteoTest.js
+node tests/WebSkyTest.js
