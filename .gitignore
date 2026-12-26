@@ -22,3 +22,6 @@ tools/.i18n-cache.json
 
 # Lab-only LAN repo for the TV (private IP inside).
 lan/
+
+# Local agent skills (the lab TV's network details inside).
+.agents/

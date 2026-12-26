@@ -114,7 +114,12 @@ def key_path(ip):
 def launch_points(ip):
     """The TV's launcher list, pairing first (the TV asks once)."""
     path = key_path(ip)
-    key = open(path).read().strip() if os.path.exists(path) else None
+    # The TV gives the key, not its address: at a new address (DHCP after a power cut) the newest saved key is tried
+    # first, so the TV doesn't ask again (with another TV's key, the TV just asks, as without one).
+    folder = os.path.dirname(path)
+    saved = [os.path.join(folder, n) for n in os.listdir(folder) if n.startswith('freemytv_ssap_')] if os.path.isdir(folder) else []
+    found = path if os.path.exists(path) else max(saved, key=os.path.getmtime) if saved else None
+    key = open(found).read().strip() if found else None
     try:
         ws = Socket(ip)
     except OSError:
@@ -182,13 +187,18 @@ def main():
     except OSError as e:
         sys.exit('Couldn\'t reach the TV at %s:3000 or 3001 (%s).' % (ip, e))
 
+    # A site pinned to the home screen is a launch point of the browser, under the browser's id (#534): one per id,
+    # the app's own launch point (<id>_default) in its place.
+    one = {}
+    for p in points:
+        if p.get('id') and (p['id'] not in one or p.get('launchPointId') == p['id'] + '_default'):
+            one[p['id']] = p
+
     # The icons go to a new folder that replaces the old one only once the list is complete.
     folder = tempfile.mkdtemp(prefix='webos-icons-', dir=ROOT)
     try:
         apps = []
-        for p in points:
-            if not p.get('id'):
-                continue
+        for p in one.values():
             icon = fetch_icon(ip, p.get('largeIcon') or p.get('icon'), folder, p['id'])
             apps.append({'id': p['id'], 'title': p.get('title') or p['id'], 'icon': 'appicons/' + icon if icon else '',
                          'color': p.get('bgColor') or p.get('iconColor') or ''})

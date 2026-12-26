@@ -1,11 +1,17 @@
 package io.freemytv;
 
+import android.accessibilityservice.AccessibilityServiceInfo;
 import android.app.UiModeManager;
+import android.content.ComponentName;
 import android.content.Context;
+import android.content.Intent;
+import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
 import android.content.res.Configuration;
 import android.os.Build;
 import android.os.SystemClock;
+import android.view.accessibility.AccessibilityManager;
 
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -29,9 +35,9 @@ import java.util.regex.Pattern;
  * Original ⇄ Free My TV. "free": our home screen and screensaver, and the apps in the lists below turned off
  * (pm disable-user: still installed, back with one button). "original": everything as it came from the factory.
  *
- * It all goes through the TV's own ADB (Adb, 127.0.0.1:5555), which you allow once on the TV. The switches run as
- * background jobs (ModeJob) in the main process; the settings screen (the :home process) asks for them and follows the
- * state file. Only the TV itself asks for switches: nothing here listens to the network.
+ * It all goes through the TV's own ADB (Adb, 127.0.0.1:5555 or the port of service.adb.tcp.port), which you allow
+ * once on the TV. The switches run as background jobs (ModeJob) in the main process; the settings screen (the :home
+ * process) asks for them and follows the state file. Only the TV itself asks for switches: nothing here listens to the network.
  */
 final class HomeMode {
     private HomeMode() {}
@@ -47,10 +53,28 @@ final class HomeMode {
     static final String FREE = "free", ORIGINAL = "original";
 
     /**
-     * Fire TV (Fire OS): Amazon's launcher keeps the Home button (`priority=950` on `CATEGORY_HOME`), so the switch
-     * refuses Free My TV mode while Original and the watchdog still run.
+     * Fire TV (Fire OS): Amazon's launcher keeps the Home button (`priority=950` on `CATEGORY_HOME`), so the switch has
+     * nothing to change there. Free My TV mode is the accessibility service (RemoteKeyService) bringing our home
+     * screen back over Amazon's launcher on every Home press; Original leaves Amazon's launcher alone.
      */
     static final boolean AMAZON = "Amazon".equalsIgnoreCase(Build.MANUFACTURER) || "Amazon".equalsIgnoreCase(Build.BRAND);
+
+    /**
+     * XGIMI projectors (G0035, MediaTek, Google TV 11): the remote's focus button (F12, a global key for
+     * com.xgimi.xrmservice) turns Google TV's home screen back on, and Home opens it from then on (#544).
+     */
+    static final boolean XGIMI = "XGIMI".equalsIgnoreCase(Build.MANUFACTURER) || "XGIMI".equalsIgnoreCase(Build.BRAND);
+
+    /**
+     * Yandex TV (YNDX-00092, Android 11): its device owner, com.yandex.tv.services.platform, pins its home screen when
+     * Yandex's config says pinHomeLauncher (on where the config doesn't say; seen from December 2026): it turns
+     * com.yandex.tv.home back on 0.4 s after it goes off ("Home was disabled while pinned, enabled back") and makes
+     * its HomeActivity the persistent HOME, which no shell command clears. An accessibility service can't help: the same
+     * app takes any service its config doesn't list out of the enabled ones at once. So there a loop in adb's shell
+     * (homeWatch) opens our home screen when HOME starts that activity; the switch still turns the package off, in
+     * case a config without the pin comes back.
+     */
+    static final boolean YANDEX = "Yandex".equalsIgnoreCase(Build.MANUFACTURER) || "Yandex".equalsIgnoreCase(Build.BRAND);
 
     /**
      * Where switching the home screen kept a TV from starting again, so the switch refuses Free My TV mode and a TV
@@ -60,6 +84,27 @@ final class HomeMode {
      * only a factory reset brought it back (10-29).
      */
     static final boolean BRICKS = "R3_GTV".equals(Build.DEVICE) || huawei();
+
+    /**
+     * CVTE firmware that starts its Home, at boot and from the Home button, as MAIN + HOME + COMMON_HOME and says so in
+     * this property (an HQ Screen HQS32NKHM, Hi3751V352E, Android 14; CleanYourTV's notes show it on Sankey, Vision and
+     * X-Vision sets too). With the stock launcher off no Home answers that intent before the first unlock, and the TV
+     * stops at its logo with ADB closed (#574). There the switch refuses unless a direct-boot-aware Home of ours
+     * answers it (BootHome.ready), which no build has yet (#578), and the boot check takes a TV already in Free My TV
+     * mode back to Original.
+     */
+    static final String BOOT_HOME_FLAG = "ro.CVT_EN_COMMON_HOME_INTENT";
+
+    /** The query that shows whether the boot intent reaches this app's home screen (BootHome.ready reads it). */
+    static final String BOOT_HOME_QUERY = "cmd package query-activities -a android.intent.action.MAIN"
+            + " -c android.intent.category.HOME -c android.intent.category.COMMON_HOME";
+
+    /** Asked through the TV's ADB, whose shell reads every property: without its own home screen this TV wouldn't start. */
+    private static boolean bootStalls(Adb adb) throws IOException {
+        String flag = adb.shell("getprop " + BOOT_HOME_FLAG);
+        if (!BootHome.flagged(flag)) return false;   // every other TV: one short answer, nothing else asked
+        return BootHome.stalls(flag, adb.shell(BOOT_HOME_QUERY), PKG + ".HomeActivity");
+    }
 
     /** Huawei's TVs and boxes, and anything on HarmonyOS (Huawei's BuildEx says so). */
     private static boolean huawei() {
@@ -89,6 +134,25 @@ final class HomeMode {
         return Ui.tr("Free My TV is a TV app: install this APK on your Android TV or Google TV (freemytv.io), not on a phone.");
     }
 
+    /** Fire TV: whether our home screen answers the Home button (RemoteKeyService). */
+    static boolean fireHome(Context c) {
+        if (!AMAZON) return false;
+        JSONObject s = state(c);
+        return FREE.equals(s.optString("mode")) && !s.optBoolean("homeReverted");
+    }
+
+    /** Fire TV: whether RemoteKeyService is enabled in the TV's accessibility settings. */
+    static boolean fireServiceOn(Context c) {
+        if (!AMAZON) return false;
+        AccessibilityManager am = c.getSystemService(AccessibilityManager.class);
+        if (am == null) return false;
+        for (AccessibilityServiceInfo info : am.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK)) {
+            String id = info.getId();
+            if (id != null && id.startsWith(PKG + "/")) return true;
+        }
+        return false;
+    }
+
     /** Classic Android TV's home screen; its recommendations service crashes on the screensaver while it's off (#11). */
     static final String TV_LAUNCHER = "com.google.android.tvlauncher";
     static final String TV_RECOMMENDATIONS = "com.google.android.tvrecommendations";
@@ -106,6 +170,8 @@ final class HomeMode {
      */
     static final String JM_LAUNCHER = "com.jm.jmlauncher", JM_HOME = "persist.sys.home.selectpkg";
     static final String HTC_HOME = "com.htc.htclauncherhighenglishd08";
+    /** Called a store demo, but on several MediaTek boards it answers the remote's Input key and pairs Bluetooth. */
+    private static final String PAIRING_DEMO = "fusion.android.tv.demo";
 
     /**
      * Turned off in Free My TV mode, when the TV has them. Google extras first, then TV-maker extras (TCL here; add
@@ -120,7 +186,7 @@ final class HomeMode {
         "com.tcl.repairguide", "com.tcl.ocean.instructions", "com.tcl.logkit",        // repair guide, manual, logs
         // Multilaser (Expressluck / CVTE board)
         "tv.anoki.acr.anokiacroptin",                                                 // Anoki ACR: watches what's on screen
-        "fusion.android.tv.demo", "com.expressluck.tvhelpmanual",                     // store demo (also Xiaomi projectors), manual
+        PAIRING_DEMO, "com.expressluck.tvhelpmanual",                                 // kept on by neededByTv (#615); manual
         // Philco (Homwee/Changhong)
         "com.homwee.aipont",                                                          // AI PONT: promo channels, app downloads
         "com.homwee.help",                                                            // user manual
@@ -133,6 +199,14 @@ final class HomeMode {
         // KTC (NextStar; MediaTek)
         "tv.anoki.acr.controller",                                                    // Anoki ACR: watches what's on screen
         "com.mediatek.tv.retaildemo", "com.electronic.manual",                        // store demo, manual
+        // Sony BRAVIA (BRAVIA_UR3, MediaTek, Android TV 10 tested; CleanYourTV's examples/sony-bravia-4k-ur3 list,
+        // reboot-checked there on four sets)
+        "tv.samba.ssm",                                                               // Samba TV ACR: watches what's on screen
+        "com.qterics.da.product", "com.sony.dtv.da.service",                          // device agents (remote support)
+        "com.sonyericsson.idd.agent", "com.sony.dtv.sonybugreportsys",                // usage data, bug-report uploader
+        "com.sony.dtv.usercontext",                                                   // viewing context for recommendations
+        "com.sony.dtv.promos", "com.sony.dtv.sonyselect",                             // promo apps
+        "com.sony.dtv.demosupport", "com.sony.dtv.demosystemsupport", "com.sony.dtv.multiscreendemo",   // store demo
         // HY300 projectors (Amlogic txhd2, Android 13): JmLauncher opens it from the Home button (JM_HOME); off only
         // once JM_HOME is ours
         HTC_HOME,                                                                     // the stock home (and an ad SDK)
@@ -156,6 +230,11 @@ final class HomeMode {
         "com.tcl.keycustomfunctionservice",                                           // remote keys; a fallback home too
         // Hotack X1BR projector (LuminaOS, Android 14): its home, settings, Wi-Fi, Bluetooth and keystone in one (#342)
         "com.htc.luminaos",
+        // KitKing firmware on HiSilicon (Visio World VW40AQ3, Hi3751, Android 9): its home screen stays on, so a boot
+        // that only it can answer still finds it (the chip #574 stopped at its logo on); ours is the default beside it
+        // (#513, tried by its owner across a restart and back to Original). With it, its TV service and sources.
+        "com.kitking.geminiplusluancher", "com.kitking.middleware.server", "com.hisilicon.tv.service",
+        "com.hisilicon.tvui", "com.hisilicon.tv.menu", "com.hisilicon.tvsetting",
         "com.tcl.channelplus",                                                        // the channel source TCL's Live TV tunes (off: black screen)
         "com.tcl.waterfall.overseas",                                                 // TCL Channel: partnercustomizer's entry and key open it
         "com.google.android.gms", "com.google.android.gsf", "com.android.vending", "com.google.android.apps.mediashell",
@@ -171,6 +250,9 @@ final class HomeMode {
         "com.mediatek.android.tv.globalkeyoverlay", "com.cltv.fast", "com.mediatek.wwtv.mediaplayer",
         "com.mediatek.androidbox", "com.expressluck.facmenu", "com.express.at.factory.factorymanager",
         "com.at.factory.androidtvaidlservice", "com.cvte.tv.at", "com.cvte.tv.fac.aging", "com.express.fac.test",
+        // CVTE's own firmware (HQ Screen, Hi3751V352E; CleanYourTV's Vision list): TV API and sources, channel keys and
+        // TV settings, the input picker, TV service (its factory menu, com.cvte.fac.menu, is FACTORY's)
+        "com.cvte.tv.api.impl", "com.cvte.tv.setting", "com.cvte.tv.globalui", "com.cvte.tvservice",
         // Philco (Homwee/Changhong, MediaTek): picture tests, overlays, updates, factory menu (pairing is above)
         "com.mediatek.tv.factorykey", "com.mediatek.testpq", "com.mediatek.overlay.tvcenter",
         "com.mediatek.overlay.tvsettings", "com.homwee.overlay.tvservice", "com.homwee.synckey", "com.homwee.upgrade",
@@ -206,6 +288,17 @@ final class HomeMode {
         "com.onn.bluetoothconnect", "com.onn.btpairoverlay", "com.onn.updatenotification", "com.gretzky.GlobalKey",
         "com.gretzky.hwinfo", "com.droidlogic", "com.droidlogic.tv.settings", "com.droidlogic.mictoggle",
         "com.droidlogic.launcher.provider", "com.droidlogic.android.tv.connecteddevices",
+        // Sony BRAVIA (MediaTek, Android TV 10): inputs and tuner, TV API and live TV, system and vendor services
+        // (the remote's keys), settings, Bravia Sync (HDMI-CEC), picture and sound, updates, IP control, AirPlay and
+        // HomeKit with the Vewd core (persistent: AirPlay crash-loops without it, CleanYourTV's UR3 list)
+        "com.sony.dtv.tvinput.external", "com.sony.dtv.tvinput.hardwaremanager", "com.sony.dtv.tvinput.provider",
+        "com.sony.dtv.tvinput.tuner", "com.sony.dtv.tvapi", "com.sony.dtv.tvx", "com.sony.dtv.sonysystemservice",
+        "com.sony.dtv.sonyvendorservice", "com.sony.dtv.settingsprovider", "com.sony.dtv.braviasyncmenu",
+        "com.sony.dtv.braviasyncservice", "com.sony.dtv.braviasyncsetting", "com.sony.dtv.panelsettings",
+        "com.sony.dtv.audiooutput", "com.sony.dtv.acousticautocalibration", "com.sony.dtv.imeproxy",
+        "com.sony.dtv.update", "com.sony.dtv.systemupdate", "com.sony.dtv.oadservice", "com.sony.dtv.otaurlprovisioning",
+        "com.sony.dtv.upgradesetup", "com.sony.dtv.webapi.core", "com.sony.dtv.airplayapp", "com.sony.dtv.homekit",
+        "com.vewd.core.service",
         // Wanbo projectors (T2 Ultra: a Skyworth board, Amlogic, Android TV 11): remote pairing and reconnect, Amlogic
         // overlay, settings and customization, projector service, Skyworth and OEM services, factory and QA tests
         "com.droidlogic.ble", "com.droidlogic.overlay", "com.mft.rcupair", "com.mtf.blereconnect", "com.mtf.customization",
@@ -214,6 +307,7 @@ final class HomeMode {
         // HY300 projectors (Hotack, Allwinner H713; Amlogic txhd2): keystone and projection settings, the HDMI player,
         // Miracast receiver
         "com.htc.htcsettings", "com.softwinner.awlivetv", "com.softwinner.miracastReceiver", "com.softwinner.tcorrection",
+        "com.xgimi.xrmservice",                                                       // XGIMI: the remote's keys, focus, keystone
         // Amazon Fire TV: launcher, settings, setup, remote pairing, inputs, live TV, channel scan, OTA updates, Appstore
         // (every com.amazon.* is refused by mayTurnOff too)
         "com.amazon.tv.launcher", "com.amazon.firehomestarter", "com.amazon.tv.settings.v2", "com.amazon.tv.settings.core",
@@ -260,6 +354,8 @@ final class HomeMode {
      * Of these, the ones the TV still needs, whatever they look like: the software under its inputs (they ask for
      * TV_INPUT_HARDWARE; off, HDMI shows "No signal" and only a full restore brought it back, CleanYourTV #321), and
      * the receiver of the remote's Input key and Bluetooth pairing (fusion.android.tv.demo on several MediaTek boards).
+     * That one always counts, whatever its dump says: a JVC's Settings opens its pairing screen by name, with no intent
+     * filter that shows it (#615). It stays in the list so a TV where it went off gets it back at the boot check.
      * null when the check didn't finish: then none of them goes off this time.
      */
     static Set<String> neededByTv(Adb adb, Set<String> pkgs) throws IOException {
@@ -277,6 +373,7 @@ final class HomeMode {
         if (!out.contains("checked") || out.contains("unknown ")) return null;
         Matcher m = Pattern.compile("keep ([\\w.]+)").matcher(out);
         while (m.find()) keep.add(m.group(1));
+        if (pkgs.contains(PAIRING_DEMO)) keep.add(PAIRING_DEMO);
         if (!keep.isEmpty()) AppLog.w("kept on, the TV's inputs or remote need them: " + String.join(", ", sorted(keep)));
         return keep;
     }
@@ -292,6 +389,23 @@ final class HomeMode {
         // Back to Free My TV before Original's revoke ran: it would stop the app mid-switch, and isn't wanted any more.
         if (FREE.equals(mode)) ModeJob.cancel(c, ModeJob.REVOKE_WATCH);
         return ModeJob.schedule(c, ModeJob.APPLY, mode, 0);
+    }
+
+    /**
+     * Whether the Home button opens a launcher the person installed (not ours, not a system app), as the system answers
+     * this app, without ADB. The boot check leaves Home there ({@link TheirChoice}), so in Free My TV mode OK on Free My
+     * TV in Home Screen runs the switch again, which takes it back. A system app's doesn't count: JmLauncher and a home
+     * screen kept on beside Google TV's setup app answer HOME too, and a switch changes nothing there.
+     */
+    static boolean homeIsTheirs(Context c) {
+        try {
+            ResolveInfo home = c.getPackageManager().resolveActivity(
+                    new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME), PackageManager.MATCH_DEFAULT_ONLY);
+            ApplicationInfo app = home == null || home.activityInfo == null ? null : home.activityInfo.applicationInfo;
+            return app != null && !PKG.equals(app.packageName) && (app.flags & ApplicationInfo.FLAG_SYSTEM) == 0;
+        } catch (RuntimeException e) {
+            return false;
+        }
     }
 
     /** Our home screen crashed 3 times in 5 minutes: give the home screen back to the TV's own (asked by :home). */
@@ -327,11 +441,22 @@ final class HomeMode {
         if (boot < 0 || homeShownAt(c) != 0) return false;
         try (FileOutputStream out = new FileOutputStream(homeShownFile(c))) {
             out.write((boot + " " + SystemClock.uptimeMillis()).getBytes(StandardCharsets.US_ASCII));
-            return true;
         } catch (IOException e) {
             return false;
         }
+        // "Home screen" starts its check from here too: the boot broadcast can reach the app a minute after the home
+        // screen came up (a Changhong on MediaTek: at 96 s, with its TV center on screen since 30 s, #396).
+        if (!AMAZON && SystemClock.elapsedRealtime() < 240_000 && "home".equals(Prefs.powerOn())) {
+            ModeJob.schedule(c, ModeJob.POWER_ON, null, 10_000);
+        }
+        return true;
     }
+
+    /** The newest power-on check's number: the home screen asks for one, the boot broadcast for another, one goes on. */
+    private static final java.util.concurrent.atomic.AtomicInteger POWER_ON_RUN =
+            new java.util.concurrent.atomic.AtomicInteger();
+    /** Uptime of the Home a power-on check last sent, while it may still be on its way to the front. */
+    private static volatile long powerOnSent;
 
     /** When the home screen first came up in this start (uptime), or 0. */
     private static long homeShownAt(Context c) {
@@ -373,6 +498,188 @@ final class HomeMode {
         return m.find() ? m.group(1) : null;
     }
 
+    // MARK: - Inputs on Amlogic TVs and projectors (a Wanbo T6 Max, Android 9): the Signal Source picker, cec_wake, cec_unmute
+
+    private static final ComponentName DROIDLOGIC_SOURCES =
+            new ComponentName("com.droidlogic.tv.settings", "com.droidlogic.tv.settings.TvSourceActivity");
+
+    /** The newest input opened from here: an older one's threads stop, so no two press Back or the volume for one. */
+    private static volatile int inputOpen;
+
+    /**
+     * An HDMI input was just opened from here (HomeApps.open, on the UI thread: only cheap checks before the threads).
+     * All of it goes through the TV's ADB, so only in Free My TV mode, where the TV has our key: anywhere else the TV
+     * would ask "Allow USB debugging?" over the input. Nothing runs on a TV without Droidlogic's picker in a build
+     * without cec_wake and cec_unmute, as the release is.
+     */
+    static void inputOpened(Context c) {
+        Context app = c.getApplicationContext();
+        // Seen on Android 8 to 10 only. From 11 the package isn't named in the manifest's <queries>, so it resolves only
+        // where one of its activities matches a <queries> intent (LAUNCHER, LEANBACK_LAUNCHER). Name it there once
+        // someone with a newer Droidlogic TV has the picker over an input.
+        boolean picker = app.getPackageManager().resolveActivity(new Intent().setComponent(DROIDLOGIC_SOURCES), 0) != null;
+        String wake = Cec.streamPath(Cec.address(Config.CEC_WAKE));
+        if (!picker && wake == null && !Config.CEC_UNMUTE) return;
+        if (!Capabilities.adb(app)) return;
+        int open = ++inputOpen;
+        if (picker || wake != null) new Thread(() -> closeSourcePicker(app, picker, wake, open), "source-picker").start();
+        if (Config.CEC_UNMUTE) new Thread(() -> keepAudioSystemUnmuted(app, 60_000, open), "audio-unmute").start();
+    }
+
+    /**
+     * Amlogic's Live TV (com.android.tv on a Wanbo T6 Max projector, Android 9) opens its Signal Source picker over
+     * the input at every cold start (QuickKeyInfo.startDroidlogicTvSource at the end of onCreate), so an HDMI input
+     * opened from here, or at power-on, came up behind a menu. Back closes it and leaves the input playing: for 8 s
+     * after we open an input, when that picker comes to the front, it gets one (the Source key pressed in those 8 s
+     * loses its picker once, too).
+     *
+     * cec_wake (config.properties, "1.1.0.0"): a box behind the input that sleeps out of the TV's reach. A box behind a
+     * soundbar isn't in the TV's CEC list while asleep, so the TV only selects the soundbar's port (1.0.0.0) and the
+     * box stays off. Its own <Set Stream Path> wakes it: written raw to Amlogic's /dev/cec (open to the shell) through
+     * the TV's ADB, a moment after the input opens, so it comes after the TV's own routing.
+     */
+    private static void closeSourcePicker(Context app, boolean picker, String wake, int open) {
+        long until = SystemClock.elapsedRealtime() + 8_000;
+        try (Adb adb = Adb.connect(app, 10_000, null)) {
+            if (wake != null) {
+                SystemClock.sleep(1500);
+                adb.shell("[ -w /dev/cec ] && printf '" + wake + "' > /dev/cec");
+                AppLog.w("input: CEC <Set Stream Path> " + Config.CEC_WAKE.trim() + ", to wake the box there");
+            }
+            while (picker && open == inputOpen && SystemClock.elapsedRealtime() < until) {
+                String front = adb.shell("dumpsys activity activities | grep -m 3 -E 'ResumedActivity|Resumed:'");
+                if (front.contains("com.droidlogic.tv.settings/.TvSourceActivity")) {
+                    adb.shell("input keyevent 4");
+                    AppLog.w("input: closed Amlogic's Signal Source picker over it");
+                    return;
+                }
+                SystemClock.sleep(400);
+            }
+        } catch (IOException | RuntimeException e) {
+            AppLog.w("input: source picker: " + e.getMessage());
+        }
+    }
+
+    /** cec_wake's <Set Stream Path> as printf escapes ("\x0f\x86\x11\x00" for 1.1.0.0), or null when unset or invalid. */
+    static String cecWakeFrame() {
+        return Cec.streamPath(Cec.address(Config.CEC_WAKE));
+    }
+
+    /**
+     * cec_unmute (config.properties), on Amlogic (/dev/cec open to the shell): a Wanbo T6 Max projector (Android 9)
+     * turns System Audio on as it starts, reads the soundbar's status (unmuted), then presses Mute on it over CEC
+     * (0x43, a toggle) while its own volume stays unmuted, so the soundbar ended up muted at every start. Runs each
+     * time we open an input: if the soundbar is already muted then (asked afresh with <Give Audio Status>), it's
+     * unmuted at once, whoever muted it; then, for `windowMs`, each Mute from the TV that leaves it muted is undone.
+     * Mutes from other remotes (the box's, the soundbar's) during the window aren't the TV's and are left alone.
+     * Unmuting is Volume Up (and Volume Down if that raised it): a Samsung HW-T5 later ignored the Mute toggle (0x43)
+     * and stayed muted, while Volume Up unmuted it. Never without the setting: it presses keys on someone's sound system.
+     */
+    private static void keepAudioSystemUnmuted(Context app, long windowMs, int open) {
+        long until = SystemClock.elapsedRealtime() + windowMs;
+        String handled = "";   // when the last Mute we undid was pressed ("2026-11-20 02:16:23")
+        boolean first = true;   // the first look: muted already when the input opened
+        boolean said = false;
+        Adb adb = null;
+        // A connection that fails or drops (the input's own ADB work runs at the same moment) is made again: the
+        // TV's Mute comes 10 to 20 s after the input opens, and missing it left the soundbar muted.
+        while (open == inputOpen && SystemClock.elapsedRealtime() < until) {
+            try {
+                if (adb == null) {
+                    adb = Adb.connect(app, 10_000, null);
+                    if (!adb.shell("[ -w /dev/cec ] && echo yes").contains("yes")) {
+                        AppLog.w("input: cec_unmute: this TV's /dev/cec isn't open to ADB's shell");
+                        break;
+                    }
+                }
+                if (first) {   // a fresh status, not the last one the TV happened to ask for
+                    adb.shell("printf '\\x05\\x71' > /dev/cec; sleep 1.5");
+                }
+                String history = adb.shell("dumpsys hdmi_control | grep -E 'Report Audio Status|User Control Pressed'");
+                // By the time of the TV's last Mute, not by counting them: the history is a ring, and the older
+                // lines leave it (the TV presses Mute twice in a start, about 7 s apart; counting missed the second).
+                String lastMute = Cec.lastTvMute(history);
+                int status = Cec.audioStatus(history);
+                boolean news = first || lastMute.compareTo(handled) > 0;
+                if (status >= 0x80 && news) {   // the high bit is mute
+                    unmuteAudioSystem(adb, status & 0x7F);
+                    AppLog.w(first ? "input: the soundbar was muted; unmuted it"
+                            : "input: the TV muted the soundbar over CEC (" + lastMute + "); unmuted it");
+                }
+                if (news) handled = lastMute;
+                first = false;
+            } catch (IOException | RuntimeException e) {
+                if (!said) AppLog.w("input: soundbar mute: " + e.getMessage() + "; trying again");
+                said = true;
+                if (adb != null) adb.close();
+                adb = null;
+            }
+            SystemClock.sleep(1_500);
+        }
+        if (adb != null) adb.close();
+    }
+
+    /** Volume Up unmutes; Volume Down after it only when it raised the volume (at the top it can't), so it stays put. */
+    private static void unmuteAudioSystem(Adb adb, int volume) throws IOException {
+        adb.shell("printf '\\x05\\x44\\x41' > /dev/cec; sleep 0.15; printf '\\x05\\x45' > /dev/cec; sleep 1;"
+                + " printf '\\x05\\x71' > /dev/cec; sleep 1.5");
+        int now = Cec.audioStatus(adb.shell("dumpsys hdmi_control | grep 'Report Audio Status'"));
+        if (now >= 0 && (now & 0x7F) > volume) {
+            adb.shell("printf '\\x05\\x44\\x42' > /dev/cec; sleep 0.15; printf '\\x05\\x45' > /dev/cec");
+        }
+    }
+
+    /** The name the box behind cec_wake gave over CEC the last time it answered ("Xiaomi TV Box"), or null. */
+    static String cecBoxName(Context c) {
+        try (FileInputStream in = new FileInputStream(new File(c.getFilesDir(), "cec-box-name"))) {
+            byte[] data = new byte[128];
+            int n = in.read(data);
+            String name = n > 0 ? new String(data, 0, n, StandardCharsets.UTF_8).trim() : "";
+            return name.isEmpty() ? null : name;
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    private static void saveCecBoxName(Context c, String name) {
+        if (name.isEmpty() || name.length() > 32 || name.equals(cecBoxName(c))) return;
+        try (FileOutputStream out = new FileOutputStream(new File(c.getFilesDir(), "cec-box-name"))) {
+            out.write(name.getBytes(StandardCharsets.UTF_8));
+        } catch (IOException ignored) {
+        }
+    }
+
+    /**
+     * At power-on with cec_wake: wakes the box right away (not after the input opens) and waits until it answers on
+     * the CEC bus (the TV lists it, not in standby), so the input opens on its picture instead of on "No signal". The
+     * <Set Stream Path> goes again every 5 s while it doesn't answer. False after `timeoutMs` without an answer, or
+     * as soon as `wanted` says no (a key came, or the screen went off: a woken box would turn the TV on).
+     */
+    static boolean wakeCecBox(Context app, long timeoutMs, java.util.function.BooleanSupplier wanted) {
+        int address = Cec.address(Config.CEC_WAKE);
+        String frame = Cec.streamPath(address);
+        if (frame == null) return false;
+        long until = SystemClock.elapsedRealtime() + timeoutMs, resend = 0;
+        try (Adb adb = Adb.connect(app, 10_000, null)) {
+            while (wanted.getAsBoolean() && SystemClock.elapsedRealtime() < until) {
+                if (SystemClock.elapsedRealtime() >= resend) {
+                    adb.shell("[ -w /dev/cec ] && printf '" + frame + "' > /dev/cec");
+                    resend = SystemClock.elapsedRealtime() + 5_000;
+                }
+                String box = adb.shell("dumpsys hdmi_control | grep -i 'physical_address: " + Cec.hex(address) + "'");
+                if (Cec.awake(box)) {
+                    saveCecBoxName(app, Cec.name(box));
+                    SystemClock.sleep(2_000);   // its HDMI output comes up a moment after it answers
+                    return true;
+                }
+                SystemClock.sleep(1_000);
+            }
+        } catch (IOException | RuntimeException e) {
+            AppLog.w("at power-on: CEC wake: " + e.getMessage());
+        }
+        return false;
+    }
+
     /**
      * At power-on "Home screen": some MediaTek TV centers put themselves on top about a second after the home screen
      * comes up at boot ("Please scan channels" where there's no antenna, #396). Gives the screen back to ours, but only
@@ -381,12 +688,15 @@ final class HomeMode {
     static void powerOnNow(Context app) {
         Prefs.reload();
         if (!"home".equals(Prefs.powerOn())) return;
+        int run = POWER_ON_RUN.incrementAndGet();
         List<String> tvApps = Arrays.asList(HomeApps.LIVE_TV_APPS);
         for (int i = 0; i < 6 && SystemClock.elapsedRealtime() < 240_000; i++) {
             if (i > 0) SystemClock.sleep(10_000);
             long shown = homeShownAt(app);
             if (shown == 0) continue;   // our home screen isn't up yet
             synchronized (RUN) {   // never in the middle of a switch or the boot check's changes
+                if (run != POWER_ON_RUN.get()) return;   // a later request took over
+                if (SystemClock.uptimeMillis() - powerOnSent < 5_000) continue;   // never two Homes in a row
                 JSONObject s = state(app);
                 if (!FREE.equals(s.optString("mode")) || s.optBoolean("homeReverted")) return;
                 try (Adb adb = Adb.connect(app, 10_000, null)) {
@@ -394,6 +704,7 @@ final class HomeMode {
                     String front = resumedPackage(adb);
                     if (front != null && tvApps.contains(front)) {
                         adb.shell("am start -a android.intent.action.MAIN -c android.intent.category.HOME");
+                        powerOnSent = SystemClock.uptimeMillis();
                         AppLog.w("at power-on: " + front + " took the screen before any key, back to the home screen");
                         return;
                     }
@@ -409,21 +720,61 @@ final class HomeMode {
         ModeJob.schedule(c, ModeJob.VERIFY, null, 0);
     }
 
+    private static int homeBacks;
+    private static long homeBacksSince;
+
+    /**
+     * A package changed (:home's LauncherApps callback). On XGIMI, Google TV's home screen turned back on gets the boot
+     * check's treatment (verifyNow) a few seconds later, so Home stays ours (#544). In the first 3 minutes after a start
+     * it waits until then (the boot check runs first), never for our own disable, and at most 10 times an hour, in case
+     * something turns it on again as soon as it goes off (a projector in standby keeps :home for days). A separate job,
+     * so a check already running isn't cut short.
+     */
+    static void packageChanged(Context c, String pkg) {
+        if (!XGIMI || !packageOf(GOOGLE_HOME).equals(pkg)) return;
+        long now = SystemClock.elapsedRealtime();
+        if (homeBacksSince == 0 || now - homeBacksSince > 3_600_000) {
+            homeBacksSince = now;
+            homeBacks = 0;
+        }
+        if (homeBacks >= 10) return;
+        int state;
+        try {
+            state = c.getPackageManager().getApplicationEnabledSetting(pkg);
+        } catch (IllegalArgumentException e) {   // not installed
+            return;
+        }
+        if (state == PackageManager.COMPONENT_ENABLED_STATE_DISABLED_USER
+                || state == PackageManager.COMPONENT_ENABLED_STATE_DISABLED) return;
+        homeBacks++;
+        AppLog.w("Google TV's home screen was turned back on: checking Free My TV mode");
+        ModeJob.schedule(c, ModeJob.HOME_BACK, null, Math.max(5_000, 180_000 - now));
+    }
+
     /**
      * The remote's app buttons (RemoteKeys) need an accessibility service that only filters those keys. It is on only
-     * on TCL, Vestel, KTC, Sony, Xiaomi and Hisense TVs and the JVC G24 (and Formovie projectors and the Google TV
-     * Streamer) in Free My TV mode, and goes off with Original. Android turns it off when this app is updated, so the
-     * boot check and an update turn it back on. A change in Remote Buttons asks again: with every button on Nothing
-     * (or the brand's default), and on TCL's Android 11, it goes off (RemoteKeys.serviceWanted).
+     * on TCL, Vestel, KTC, Sony, Xiaomi and Hisense TVs, the JVC G24, Formovie projectors, Chromecast with Google TV
+     * (Sabrina, YouTube only) and the Google TV Streamer in Free My TV mode; Original turns it off. Android turns it
+     * off when this app is updated, so the boot check and an update turn it back on. Changing Remote Buttons asks
+     * again. It goes off with every button on Nothing (or the brand's default), and on TCL's Android 11
+     * (RemoteKeys.serviceWanted).
      */
     static void ensureRemoteService(Context c, long delayMs) {
         if (RemoteKeys.supported()) ModeJob.schedule(c, ModeJob.REMOTE, null, delayMs);
     }
 
     static void ensureRemoteServiceNow(Context app) {
-        if (!RemoteKeys.supported() || !FREE.equals(state(app).optString("mode"))) return;
+        synchronized (RUN) {   // never in the middle of a switch or a revert: a loop started after Original would stay
+            ensureRemoteServiceLocked(app);
+        }
+    }
+
+    private static void ensureRemoteServiceLocked(Context app) {
+        JSONObject s = state(app);
+        if (!RemoteKeys.supported() || !FREE.equals(s.optString("mode"))) return;
         try (Adb adb = Adb.connect(app, 10_000, null)) {
             remoteService(app, adb, RemoteKeys.serviceWanted());
+            volumeWatch(adb, !s.optBoolean("homeReverted") && volumeWatchWanted(adb));   // the revert stopped it
         } catch (IOException e) {
             AppLog.w("remote buttons service: " + e.getMessage());
         }
@@ -459,7 +810,7 @@ final class HomeMode {
                 : "settings put secure enabled_accessibility_services '" + String.join(":", list) + "'");
         if (on) adb.shell("settings put secure accessibility_enabled 1");
         else if (list.isEmpty() && state(c).optBoolean("accessibilityWasOff")) adb.shell("settings put secure accessibility_enabled 0");
-        AppLog.w("remote buttons service " + (on ? "on" : "off"));
+        AppLog.w("accessibility service " + (on ? "on" : "off"));
     }
 
     private static final String NOW_PLAYING = PKG + "/" + PKG + ".NowPlaying";
@@ -520,7 +871,31 @@ final class HomeMode {
     private static void applyFree(Context c) {
         JSONObject s = state(c);
         if (AMAZON) {
-            done(c, Ui.tr("On Fire TV the Home button belongs to Amazon's home screen. Free My TV stays an app here: open it from your apps."));
+            busy(c, Ui.tr("Turning Free My TV on…"));
+            s = state(c);
+            try {
+                s.put("mode", FREE).put("since", System.currentTimeMillis()).put("homeReverted", false).put("error", "");
+            } catch (JSONException ignored) {}
+            save(c, s);
+            Watchdog.clear(c);
+            boolean service = fireServiceOn(c);
+            // The switch can turn the service on through the TV's own ADB, as it does for the remote buttons. Only where
+            // ADB answered before (on most Fire TVs it never answers the app): otherwise the settings say where to do it.
+            if (!service && s.optBoolean("adbAuthorized")) {
+                try (Adb adb = connect(c, s)) {
+                    remoteService(c, adb, true);
+                    for (int i = 0; i < 10 && !service; i++) {   // the system takes a moment to bind it
+                        SystemClock.sleep(200);
+                        service = fireServiceOn(c);
+                    }
+                } catch (IOException e) {
+                    AppLog.w("Fire TV accessibility service: " + e.getMessage());
+                }
+            }
+            done(c, null);
+            notice(c, service
+                    ? Ui.tr("Free My TV is on: the Home button brings it back.")
+                    : Ui.tr("Free My TV is on. Turn on Free My TV in Settings > Accessibility, so the Home button brings it back."));
             return;
         }
         if (BRICKS) {
@@ -532,26 +907,46 @@ final class HomeMode {
             return;
         }
         try (Adb adb = connect(c, s)) {
+            // CVTE's boot (#574): asked first, before anything is saved or turned off. The same words as BRICKS.
+            if (bootStalls(adb)) {
+                AppLog.w("the switch refused: this TV starts its Home with " + BOOT_HOME_FLAG + ", which only its own launcher answers");
+                done(c, bricksText());
+                return;
+            }
             // The TV's own home screen and screensaver, recorded once (before ours replace them) so "original" restores
             // exactly what was there, on any brand.
+            boolean adopted = adopt(c, adb, s);
             String home = originalHome(s);
+            // The TV's home screen is off (adopted) or was until now: its Home button can't be timed (Original times it).
+            boolean wasOff = adopted && !home.isEmpty();
             if (home.isEmpty() || home.startsWith(PKG + "/")) {
-                String found = currentHome(adb);
+                String found = turnedOffHome(adb, s);
+                if (found != null) wasOff = true;
+                else found = currentHome(adb);
+                if (found == null) {
+                    // No holder to read (Android 8 and 9 have no `cmd role`, and the chooser answers until a default is
+                    // set), or it's ours: the TV's own, when it has exactly one (#453).
+                    found = stockHomeAtSwitch(adb, s);
+                    // Its Home button can't be timed now, nor at a retry: HOME opens the chooser or ours (Original times it).
+                    if (found != null && metrics(state(c), ORIGINAL) == null) putMetric(c, ORIGINAL, "at", System.currentTimeMillis());
+                }
                 home = found != null ? realHome(found) : "";
                 if (home.isEmpty()) AppLog.w("original home screen not recorded (HOME resolves to \"" + homeHolder(adb) + "\"): Original will pick the TV's own");
             }
+            if (wasOff && metrics(state(c), ORIGINAL) == null) putMetric(c, ORIGINAL, "at", System.currentTimeMillis());
             String dream = originalDream(s);
             if (dream.isEmpty()) dream = defaultDream(adb);
             JSONObject latest = state(c);
             latest.put("originalHome", home).put("originalDream", dream);
             String saver = adb.shell("settings get secure screensaver_components").trim();
-            if (!saver.contains(PKG + "/")) latest.put("originalScreensaver", safeComponents(saver));
+            if (!adopted && !saver.contains(PKG + "/")) latest.put("originalScreensaver", OriginalRecord.safeComponents(saver));
             boolean jm = hasJm(adb);
             String jmBefore = jm ? jmHome(adb) : "";
-            if (jm && !jmBefore.equals(PKG)) latest.put("originalJmHome", jmBefore.matches("[\\w.]*") ? jmBefore : "");
+            if (!adopted && jm && !jmBefore.equals(PKG)) latest.put("originalJmHome", jmBefore.matches("[\\w.]*") ? jmBefore : "");
             save(c, latest);
             // Turning off an app makes Android delete the Wi-Fi networks it saved (#14), and Original can't bring them
-            // back. The TV's first setup usually saved the network: then stop here, before anything changes.
+            // back. The TV's first setup usually saved the network (or its home screen did, which goes off too):
+            // then stop here, before anything changes.
             Set<String> owners = wifiOwners(adb);
             if (owners == null) {
                 // Nobody can tell who saved the networks: on Wi-Fi, stop before anything changes.
@@ -560,9 +955,18 @@ final class HomeMode {
                 }
                 owners = new HashSet<>();
             }
-            boolean setupHome = setupIsHome(adb);
-            if ((setupHome && owners.contains(GOOGLE_SETUP)) || owners.contains(packageOf(home))) {
+            // By name, for adb logcat: the message only says whether it was the setup app or the home screen (#411).
+            if (!owners.isEmpty()) AppLog.w("Wi-Fi networks saved by " + String.join(", ", sorted(owners)));
+            // Off since an earlier install (a reinstall), it answers no query: the TV's record says it was one.
+            Set<String> ours = recorded(adb);
+            boolean setupHome = setupIsHome(adb) || ours.contains(GOOGLE_SETUP);
+            if (setupHome && owners.contains(GOOGLE_SETUP)) {
                 throw new IOException(Ui.tr("the TV's first setup saved the Wi-Fi, and turning it off would erase those networks. "
+                        + "In Settings → Network & Internet, forget the network and connect again (networks out of range don't "
+                        + "show there: Claude Code can remove them from your computer), then try once more."));
+            }
+            if (owners.contains(packageOf(home))) {
+                throw new IOException(Ui.tr("the TV's home screen saved the Wi-Fi, and turning it off would erase those networks. "
                         + "In Settings → Network & Internet, forget the network and connect again (networks out of range don't "
                         + "show there: Claude Code can remove them from your computer), then try once more."));
             }
@@ -571,8 +975,11 @@ final class HomeMode {
                 busy(c, Ui.tr("Measuring the original home screen…"));
                 measure(c, adb, ORIGINAL, true);
             }
-            busy(c, Ui.tr("Switching the home screen and screensaver…"));
+            busy(c, Capabilities.screensaver(c) ? Ui.tr("Switching the home screen and screensaver…")
+                    : Ui.tr("Switching the home screen…"));
             Watchdog.clear(c);
+            Set<String> offNow = offNow(adb);   // before anything changes too: it can fail
+            recordOriginal(adb, state(c));   // before anything changes: an uninstall erases the state file
             check(adb.shell("cmd package set-home-activity " + HOME_ACTIVITY), "Success",
                     Ui.tr("Android didn't accept the new home screen"));
             if (Config.SCREENSAVER) adb.shell("settings put secure screensaver_components " + DREAM);
@@ -587,8 +994,6 @@ final class HomeMode {
             Set<String> keptOff = new HashSet<>(stringList(state(c), "keptOff"));
             // Off now and not on our list: the person turned it off, unless an earlier install of Free My TV did (its
             // list lives in the TV's settings too, since an uninstall erases our state file).
-            Set<String> ours = recorded(adb);
-            Set<String> offNow = packages(adb, "-d");
             // A reinstall starts from a fresh state: only the TV's record knows what an older version turned off that's
             // no longer on the list. One that won't turn on stays recorded, so Original tries again.
             disabled.addAll(offTheList(adb, ours, offNow, packageOf(home)));
@@ -606,6 +1011,11 @@ final class HomeMode {
                 AppLog.w("couldn't check what the TV's inputs need: nothing goes off this time");
                 needed = candidates;
             }
+            Set<String> going = new HashSet<>(candidates);
+            going.removeAll(needed);
+            going.removeAll(owners);
+            going.removeAll(keptOff);
+            record(adb, disabled, going);
             String homePkg = packageOf(home);
             boolean setupOn = setupHome && present.contains(GOOGLE_SETUP) && !keptOff.contains(GOOGLE_SETUP);
             int done = 0;
@@ -630,7 +1040,7 @@ final class HomeMode {
                     AppLog.w("could not turn off " + pkg + ": " + out.trim());
                 }
             }
-            record(adb, disabled);
+            record(adb, disabled, Collections.emptySet());
             s = state(c);
             s.put("mode", FREE).put("since", System.currentTimeMillis()).put("homeReverted", false)
                     .put("disabled", new JSONArray(sorted(disabled))).put("setupHome", setupHome);
@@ -643,7 +1053,11 @@ final class HomeMode {
                 }
             }
             wakeWatch(adb, true);
-            notice(c, Ui.trf("Free My TV is on: new home screen and screensaver, {n} apps turned off.", "n", disabled.size()));
+            volumeWatch(adb, volumeWatchWanted(adb));
+            regrantWatch(c, adb);
+            notice(c, Capabilities.screensaver(c)
+                    ? Ui.trf("Free My TV is on: new home screen and screensaver, {n} apps turned off.", "n", disabled.size())
+                    : Ui.trf("Free My TV is on: new home screen, {n} apps turned off.", "n", disabled.size()));
             busy(c, Ui.tr("Measuring Free My TV…"));
             measure(c, adb, FREE, false);
             done(c, null);
@@ -660,18 +1074,43 @@ final class HomeMode {
 
     private static void applyOriginal(Context c) {
         JSONObject s = state(c);
+        // Not in Free My TV mode: after an uninstall or Clear data, or again after an Original that partly worked (pending).
+        boolean wasFree = FREE.equals(s.optString("mode"));
+        if (AMAZON) {
+            busy(c, Ui.tr("Turning Free My TV off…"));
+            s = state(c);
+            try {
+                s.put("mode", ORIGINAL).put("since", System.currentTimeMillis()).put("homeReverted", false).put("error", "");
+            } catch (JSONException ignored) {}
+            save(c, s);
+            // The Home button is back with that alone. Where the TV's ADB never answered the app (most Fire TVs),
+            // nothing else was ever changed. Where it did, the usual way below takes back what went through it: the
+            // service, Home Settings' permissions, and what a version before 1.2 turned off on a Fire TV.
+            if (!s.optBoolean("adbAuthorized")) {
+                done(c, null);
+                notice(c, Ui.tr("Original mode: the Home button opens Amazon's home screen again."));
+                return;
+            }
+        }
         try (Adb adb = connect(c, s)) {
             busy(c, Ui.tr("Turning the apps back on…"));
+            adopt(c, adb, s);
             String home = originalHome(s);
-            Set<String> toEnable = new HashSet<>(stringList(s, "disabled"));
-            for (String pkg : targets(home, originalDream(s), true)) {
-                if (!Arrays.asList(DEBLOAT).contains(pkg) && !Arrays.asList(ASSISTANT).contains(pkg)) toEnable.add(pkg);
+            Set<String> disabled = new HashSet<>(stringList(s, "disabled"));
+            Set<String> recorded = recorded(adb);
+            // The TV's own ones even where no list names them, but only from Free My TV mode, which knows what was off
+            // before it (keptOff): otherwise one that's off may be the person's doing.
+            Set<String> more = new HashSet<>();
+            if (wasFree) for (String pkg : targets(home, originalDream(s), true)) {
+                if (!Arrays.asList(DEBLOAT).contains(pkg) && !Arrays.asList(ASSISTANT).contains(pkg)) more.add(pkg);
             }
-            toEnable.removeAll(stringList(s, "keptOff"));
+            Set<String> offNow = offNow(adb);
+            Set<String> toEnable = OriginalRecord.toEnable(disabled, recorded, offNow, new HashSet<>(stringList(s, "keptOff")), more);
             Set<String> present = packages(adb, "");
+            if (present.isEmpty()) throw new IOException("pm list packages: no answer");   // nothing would come back, unsaid
             // The TV's home screen first and Google TV's setup app last, after the home screen is back: alone, its
             // recovery screen would take the Home button.
-            boolean setupBack = toEnable.remove(GOOGLE_SETUP) && packages(adb, "-d").contains(GOOGLE_SETUP);
+            boolean setupBack = toEnable.remove(GOOGLE_SETUP) && offNow.contains(GOOGLE_SETUP);
             List<String> order = sorted(toEnable);
             String homePkg = packageOf(home);
             if (order.remove(homePkg)) order.add(0, homePkg);
@@ -686,7 +1125,19 @@ final class HomeMode {
                 if (!out.contains("new state: enabled")) failed.add(pkg);
             }
             busy(c, Ui.tr("Restoring the original home screen…"));
+            if (home.isEmpty()) {   // never recorded, but findable now that its package is back on
+                recorded.addAll(disabled);
+                home = homeAmong(adb, recorded);
+            }
+            if (home.isEmpty() && !wasFree) {   // none of ours: the home screen in use stays
+                String inUse = currentHome(adb);
+                if (inUse != null && !inUse.contains("FallbackHome")) home = realHome(inUse);
+            }
             boolean homeOk = restoreHome(adb, home);
+            // The TV's home screen still off (another launcher may answer HOME): not back, and the setup app waits for it.
+            // Google TV's counts too, unless the one recorded is the TV's own and on (not a launcher the person installed).
+            if (failed.contains(packageOf(home))
+                    || failed.contains(packageOf(GOOGLE_HOME)) && !systemHomeOn(adb, originalHome(s))) homeOk = false;
             if (hasJm(adb) && !setJmHome(adb, s.optString("originalJmHome", ""))) homeOk = false;
             if (setupBack) {
                 if (homeOk && adb.shell("pm enable " + GOOGLE_SETUP).contains("new state: enabled")) {
@@ -695,14 +1146,16 @@ final class HomeMode {
                     failed.add(GOOGLE_SETUP);
                 }
             }
-            record(adb, new HashSet<>(failed));
             restoreScreensaver(adb, s);
+            // Last, and only what's back on leaves the list: with anything still off, Original can be chosen again (pending).
+            if (record(adb, new HashSet<>(failed), Collections.emptySet()) && homeOk) adb.shell("settings delete global " + ORIGINAL_RECORD);
             try {
                 remoteService(c, adb, false);
             } catch (IOException e) {
                 AppLog.w("remote buttons service: " + e.getMessage());
             }
             wakeWatch(adb, false);
+            volumeWatch(adb, false);
             SleepTimer.stop(c);
             adb.shell("appops set " + PKG + " SYSTEM_ALERT_WINDOW default");   // SleepOverlay's, if it was allowed
             Capabilities.forget(c, Capabilities.OVERLAY);                       // asked again next time
@@ -767,7 +1220,7 @@ final class HomeMode {
         for (String line : adb.shell("cmd package query-activities --brief --user 0 -a android.intent.action.MAIN"
                 + " -c android.intent.category.HOME").split("\n")) {
             line = line.trim();
-            if (!COMPONENT.matcher(line).matches() || line.startsWith(PKG + "/") || line.startsWith(GOOGLE_SETUP + "/")
+            if (!OriginalRecord.COMPONENT.matcher(line).matches() || line.startsWith(PKG + "/") || line.startsWith(GOOGLE_SETUP + "/")
                     || line.contains("FallbackHome")) continue;
             if (!system.contains(packageOf(line))) continue;
             if (found != null) return null;      // two system home screens: don't guess
@@ -776,13 +1229,80 @@ final class HomeMode {
         return found;
     }
 
+    /**
+     * {@link #stockHome} for a switch that can't read HOME's holder. Not where Google TV's home is installed (Original
+     * takes that one), nor while an earlier switch's work is still off, after a reinstall: the home screen it turned off
+     * is no candidate then, and a lone vendor app that opens HOME would be taken for it.
+     */
+    private static String stockHomeAtSwitch(Adb adb, JSONObject s) throws IOException {
+        if (adb.shell("pm path " + packageOf(GOOGLE_HOME)).contains("package:")) return null;
+        Set<String> earlier = recorded(adb);
+        earlier.addAll(stringList(s, "disabled"));
+        earlier.retainAll(offNow(adb));
+        return earlier.isEmpty() ? stockHome(adb) : null;
+    }
+
+    /**
+     * The TV's home screen after a reinstall over a version that recorded only the list: off, it answers no query, so
+     * what we turned off comes back on first (never Google TV's setup app) and the switch turns it off again. null when
+     * nothing of ours is off or no home screen is among it.
+     */
+    private static String turnedOffHome(Adb adb, JSONObject s) throws IOException {
+        if (FREE.equals(s.optString("mode"))) return null;
+        Set<String> earlier = recorded(adb);
+        earlier.retainAll(offNow(adb));
+        for (String pkg : sorted(earlier)) if (!pkg.equals(GOOGLE_SETUP)) adb.shell("pm enable " + pkg);
+        String home = earlier.isEmpty() ? "" : homeAmong(adb, earlier);
+        return home.isEmpty() ? null : home;
+    }
+
+    private static String homeAmong(Adb adb, Set<String> pkgs) throws IOException {
+        Set<String> notHomes = new HashSet<>(Arrays.asList(DEBLOAT));
+        notHomes.remove(HTC_HOME);   // the one on that list that is a TV's home screen
+        notHomes.add(GOOGLE_SETUP);
+        return OriginalRecord.homeAmong(adb.shell("cmd package query-activities --brief --user 0"
+                + " -a android.intent.action.MAIN -c android.intent.category.HOME"), pkgs, packageOf(GOOGLE_HOME), notHomes);
+    }
+
+    /**
+     * {@link #stockHome}, recorded as the original home screen for a switch that couldn't read it; or "". Only Google's
+     * launcher here: this check runs by itself, and on a TV switched earlier the real home screen may be off, leaving a
+     * lone vendor app that opens HOME. Any other home screen is recorded by going through Original once.
+     */
+    private static String recordStockHome(Context c, Adb adb) throws IOException, JSONException {
+        if (adb.shell("pm path " + packageOf(GOOGLE_HOME)).contains("package:")) return "";
+        String stock = stockHome(adb);
+        if (stock == null || !TV_LAUNCHER.equals(packageOf(stock))) return "";
+        String home = realHome(stock);
+        save(c, state(c).put("originalHome", home));
+        AppLog.w("original home screen recorded at the check: " + home);
+        return home;
+    }
+
     /** Safety net: our home screen crashed 3 times in a row. The home screen and the screensaver go back; the rest stays. */
     static void revertHomeNow(Context app) {
         synchronized (RUN) {
             JSONObject s = state(app);
+            if (AMAZON) {   // the Home button is the service's there: it follows the state, and needs no ADB
+                if (!FREE.equals(s.optString("mode")) || s.optBoolean("homeReverted")) return;
+                try {
+                    s.put("homeReverted", true);
+                } catch (JSONException ignored) {}
+                save(app, s);
+                notice(app, Ui.tr("Free My TV's home screen crashed 3 times in a row; the Home button goes back to Amazon's home screen."));
+                SleepTimer.stop(app);
+                if (!s.optBoolean("adbAuthorized")) return;   // no ADB there: nothing else was ever allowed
+                try (Adb adb = Adb.connect(app, 10_000, null)) {
+                    nowPlaying(app, adb, false);   // as on every TV: the revert takes the listener back
+                } catch (IOException e) {
+                    AppLog.w("now playing: " + e.getMessage());
+                }
+                return;
+            }
             try (Adb adb = Adb.connect(app, 10_000, null)) {
                 boolean ours = homeHolder(adb).contains(PKG);
                 if (!ours && (!FREE.equals(s.optString("mode")) || s.optBoolean("homeReverted"))) return;
+                adopt(app, adb, s);   // Clear data in Free My TV mode leaves Home with us and no state file
                 String home = originalHome(s);
                 List<String> keptOff = stringList(s, "keptOff");
                 if (!restoreHome(adb, home)) {
@@ -813,10 +1333,11 @@ final class HomeMode {
                         stillOff.add(pkg);
                     }
                 }
-                record(adb, stillOff);
+                record(adb, stillOff, Collections.emptySet());
                 // The screensaver first: if that fails, the revert isn't marked done and the next try does it again.
                 restoreScreensaver(adb, s);
                 wakeWatch(adb, false);
+                volumeWatch(adb, false);
                 SleepTimer.stop(app);   // its row shows Unavailable from now on
                 try {
                     nowPlaying(app, adb, false);   // and so does Now Playing's
@@ -857,7 +1378,14 @@ final class HomeMode {
                 return;
             }
             List<String> fixed = new ArrayList<>();
+            boolean stalls = false;
+            verify:
             try (Adb adb = Adb.connect(app, 10_000, null)) {
+                // CVTE's boot (#574): asked before anything is completed, so the TV's home screen never goes off again there.
+                if (bootStalls(adb)) {
+                    stalls = true;
+                    break verify;   // Original opens its own connection: this one closes first
+                }
                 try {   // as the widget says: a TV update can take it back, and a take-back can have failed
                     nowPlaying(app, adb, !s.optBoolean("homeReverted") && nowPlayingOn());
                 } catch (IOException e) {
@@ -868,6 +1396,9 @@ final class HomeMode {
                 Set<String> owners = wifiOwners(adb);
                 boolean reverted = s.optBoolean("homeReverted");
                 String home = originalHome(s);
+                // Switched without the TV's home screen recorded (Android 8 and 9, #453): recorded now, so it goes
+                // off here as at the switch, and Original turns it back on.
+                if (home.isEmpty() && !reverted) home = recordStockHome(app, adb);
                 String homePkg = packageOf(home);
                 // Who saved the Wi-Fi unknown: the setup app and the home screen wait for the next check.
                 Set<String> wait = new HashSet<>();
@@ -908,7 +1439,7 @@ final class HomeMode {
                 // person turned it off (their launcher needs that), so it's theirs and Original leaves it off.
                 String googleHome = packageOf(GOOGLE_HOME);
                 boolean theirs = !googleHome.equals(homePkg) && disabledNow.contains(googleHome)
-                        && !disabled.contains(googleHome) && !keptOff.contains(googleHome);
+                        && !recorded(adb).contains(googleHome) && !disabled.contains(googleHome) && !keptOff.contains(googleHome);
                 if (theirs) keptOff.add(googleHome);
                 Set<String> candidates = new HashSet<>();
                 for (String pkg : wanted) {
@@ -939,6 +1470,12 @@ final class HomeMode {
                         disabledNow.remove(HTC_HOME);
                     }
                 }
+                Set<String> going = new HashSet<>(candidates);
+                going.removeAll(needed);
+                going.removeAll(owners);
+                going.removeAll(wait);
+                going.removeAll(disabledNow);
+                if (!going.isEmpty()) record(adb, disabled, going);
                 boolean setupOn = present.contains(GOOGLE_SETUP) && !disabledNow.contains(GOOGLE_SETUP)
                         && s.optBoolean("setupHome", true);
                 for (String pkg : order) {
@@ -970,26 +1507,46 @@ final class HomeMode {
                         AppLog.w("turned the TV's home screen back on: Google TV's setup app is on");
                     }
                 }
-                if (!reverted && !homeHolder(adb).contains(PKG)) {
+                // A launcher or screensaver the person installed (another app's, not the TV's) was their choice:
+                // leave it. Only the TV's own taking them back (after an update, say) is put right. Never one this
+                // mode turns off (the recorded home screen, where a TV keeps it among the installed apps), nor one
+                // that's off now, which can't open.
+                Set<String> chosen = packages(adb, "-3 -e");
+                chosen.removeAll(wanted);
+                chosen.removeAll(disabled);
+                String holder = homeHolder(adb);
+                String theirHome = reverted ? null : TheirChoice.home(holder, PKG, chosen);
+                if (theirHome != null) AppLog.w("left the home screen to " + theirHome + ": an app the person installed");
+                if (!reverted && theirHome == null && !holder.contains(PKG)) {
                     adb.shell("cmd package set-home-activity " + HOME_ACTIVITY);
                     fixed.add(Ui.tr("the home screen"));
                 }
                 wakeWatch(adb, !reverted);   // again after a restart, which ends it (running already: left alone)
+                volumeWatch(adb, !reverted && volumeWatchWanted(adb));
                 // Whole component names: ".ScreensaverAlone" (Android 11 to 12L) contains ".Screensaver" (the others).
                 List<String> savers = Arrays.asList(adb.shell("settings get secure screensaver_components").trim().split(","));
-                if (Config.SCREENSAVER && !reverted && !savers.contains(DREAM)) {
+                String theirSaver = Config.SCREENSAVER && !reverted ? TheirChoice.saver(savers, PKG, chosen) : null;
+                if (theirSaver != null) AppLog.w("left the screensaver to " + theirSaver + ": an app the person installed");
+                if (Config.SCREENSAVER && !reverted && theirSaver == null && !savers.contains(DREAM)) {
                     adb.shell("settings put secure screensaver_components " + DREAM);
                     if (!savers.contains(OTHER_DREAM)) fixed.add(Ui.tr("the screensaver"));   // ours, moved: not the TV
                 } else if (!Config.SCREENSAVER && !reverted && (savers.contains(DREAM) || savers.contains(OTHER_DREAM))) {
                     restoreScreensaver(adb, s);   // screensaver=false since the switch: the TV's own again
                 }
-                record(adb, disabled);
+                record(adb, disabled, Collections.emptySet());
                 JSONObject latest = state(app);
+                if (latest.has("originalHome")) recordOriginal(adb, latest);   // switched by a version that kept only the list
                 latest.put("disabled", new JSONArray(sorted(disabled)));
                 if (theirs) latest.put("keptOff", new JSONArray(keptOff));
                 save(app, latest);
             } catch (Exception e) {
                 notice(app, Ui.trf("Couldn't check Free My TV: {error}", "error", e.getMessage()));
+                return;
+            }
+            if (stalls) {   // as where BRICKS says so, above
+                AppLog.w("Free My TV mode where the TV's start needs its own home screen: back to Original");
+                applyOriginal(app);
+                notice(app, bricksText());
                 return;
             }
             if (!fixed.isEmpty()) {
@@ -1090,6 +1647,7 @@ final class HomeMode {
 
     /** Starts the loop on a Hikeen board, once, or stops it. Only logs: what called it goes on either way. */
     private static void wakeWatch(Adb adb, boolean on) {
+        homeWatch(adb, on);
         try {
             if (!on) {
                 if (!wakeRunning(adb)) return;
@@ -1109,7 +1667,91 @@ final class HomeMode {
 
     /** Only process numbers count: a TV without pgrep answers with an error. */
     private static boolean wakeRunning(Adb adb) throws IOException {
-        return adb.shell("pgrep -f " + WAKE_MATCH).trim().matches("\\d+(\\s+\\d+)*");
+        return running(adb, WAKE_MATCH);
+    }
+
+    private static boolean running(Adb adb, String match) throws IOException {
+        return adb.shell("pgrep -f " + match).trim().matches("\\d+(\\s+\\d+)*");
+    }
+
+    // MARK: - Yandex TV: its pinned home screen
+
+    /**
+     * Yandex TV (YANDEX): Home starts Yandex's pinned HomeActivity whatever the default home is. This loop, in adb's
+     * shell like the wake watch, reads ActivityTaskManager's start lines and opens our home screen when HOME was sent to
+     * that activity: only HOME, so Yandex's other screens in that package (its player, its pages) stay. Started and
+     * stopped where the wake watch is (the switch, the boot check, Original, the watchdog's revert).
+     */
+    private static final String HOME_WATCH = "freemytv-home";
+    private static final String HOME_WATCH_MATCH = "'freemytv-hom[e]'";
+    private static final String HOME_WATCH_LOOP = "trap \"\" HUP; logcat -T 1 -s ActivityTaskManager:I " + HOME_WATCH + ":S"
+            + " | while read -r line; do case \"$line\" in *\"START u0 \"*\"category.HOME\"*\"cmp=com.yandex.tv.home/.HomeActivity\"*)"
+            + " am start -n " + HOME_ACTIVITY + " >/dev/null 2>&1;; esac; done";
+
+    private static void homeWatch(Adb adb, boolean on) {
+        if (!YANDEX) return;
+        try {
+            if (!on) {
+                if (!running(adb, HOME_WATCH_MATCH)) return;
+                adb.shell("pkill -f " + HOME_WATCH_MATCH);
+                AppLog.w("home watch off");
+                return;
+            }
+            if (running(adb, HOME_WATCH_MATCH)) return;
+            adb.shell("trap \"\" HUP; setsid sh -c '" + HOME_WATCH_LOOP + "' " + HOME_WATCH + " </dev/null >/dev/null 2>&1 &");
+            AppLog.w(running(adb, HOME_WATCH_MATCH) ? "home watch on: Home opens Free My TV over Yandex's pinned home screen"
+                    : "home watch didn't start");
+        } catch (IOException e) {
+            AppLog.w("home watch: " + e.getMessage());
+        }
+    }
+
+    // MARK: - TCL: a held Volume key (#543)
+
+    /** Where VolumeWatch's loop runs: TCL's Android 14 and newer, where it was measured (a 55C805; #543's 85C8K). */
+    private static final boolean VOLUME_TV = RemoteKeys.TCL && Build.VERSION.SDK_INT >= 34;
+
+    /**
+     * Starts VolumeWatch's loop in adb's shell once, or stops it; started with Free My TV mode (and by the boot check,
+     * an update and a change in Remote Buttons), ended by Original and the watchdog's revert. The loop is its own
+     * session, so stopping kills its group, getevent included. Only logs: what called it goes on either way.
+     */
+    private static void volumeWatch(Adb adb, boolean on) {
+        if (!VOLUME_TV) return;   // never started anywhere else
+        try {
+            String running = adb.shell("pgrep -f " + VolumeWatch.MATCH).trim();
+            boolean there = running.matches("\\d+(\\s+\\d+)*");
+            if (!on) {
+                if (!there) return;
+                for (String pid : running.split("\\s+")) adb.shell("kill -- -" + pid);
+                adb.shell("pkill -f " + VolumeWatch.MATCH);   // a subshell left without its group's leader
+                adb.shell("rm -f " + VolumeWatch.FLAGS + ".*");
+                boolean gone = !adb.shell("pgrep -f " + VolumeWatch.MATCH).trim().matches("\\d+(\\s+\\d+)*");
+                AppLog.w(gone ? "volume watch off" : "volume watch didn't stop");
+                return;
+            }
+            if (there) return;
+            // HUP ignored from the start, as for wakeWatch.
+            adb.shell("trap \"\" HUP; setsid sh -c '" + VolumeWatch.loop(REMOTE_SERVICE) + "' " + VolumeWatch.NAME
+                    + " </dev/null >/dev/null 2>&1 &");
+            boolean up = adb.shell("pgrep -f " + VolumeWatch.MATCH).trim().matches("\\d+(\\s+\\d+)*");
+            AppLog.w(up ? "volume watch on: a held Volume key repeats (#543)" : "volume watch didn't start");
+        } catch (IOException e) {
+            AppLog.w("volume watch: " + e.getMessage());
+        }
+    }
+
+    /**
+     * Whether the loop is wanted: with the key service wanted and really enabled. Without the filter the system
+     * repeats the key itself, and two repeats would double it (the loop checks that again at every hold).
+     */
+    private static boolean volumeWatchWanted(Adb adb) {
+        if (!VOLUME_TV || !RemoteKeys.serviceWanted()) return false;
+        try {
+            return adb.shell("settings get secure enabled_accessibility_services").contains(REMOTE_SERVICE);
+        } catch (IOException e) {
+            return false;
+        }
     }
 
     // MARK: - Continue Watching's permission
@@ -1117,7 +1759,8 @@ final class HomeMode {
     /**
      * Continue Watching reads Android TV's Watch Next list, which needs READ_TV_LISTINGS. It is granted only when you
      * pick Continue Watching (Home Settings asks this from :home), through the TV's own ADB so the TV doesn't ask;
-     * if that fails, Home Settings falls back to Android's own permission dialog.
+     * if that fails, Home Settings falls back to Android's own permission dialog. The switch to Free My TV mode grants
+     * it again while Continue Watching is still picked (regrantWatch), since Original took it back.
      */
     static void requestWatchGrant(Context c) {
         ModeJob.schedule(c, ModeJob.GRANT_WATCH, null, 0);
@@ -1126,8 +1769,26 @@ final class HomeMode {
     static void grantWatchNow(Context app) {
         if (WatchNext.allowed(app)) return;
         try (Adb adb = Adb.connect(app, 8_000, null)) {
-            adb.shell("pm grant " + PKG + " " + WatchNext.PERMISSION);
-            AppLog.w("continue watching permission " + (WatchNext.allowed(app) ? "granted" : "not granted"));
+            grantWatch(app, adb);
+        } catch (IOException e) {
+            AppLog.w("continue watching permission: " + e.getMessage());
+        }
+    }
+
+    private static void grantWatch(Context app, Adb adb) throws IOException {
+        adb.shell("pm grant " + PKG + " " + WatchNext.PERMISSION);
+        AppLog.w("continue watching permission " + (WatchNext.allowed(app) ? "granted" : "not granted"));
+    }
+
+    /**
+     * At the switch to Free My TV mode: Original took the permission back, and with Continue Watching still picked the
+     * home screen would only say it's missing. Not picked, nothing is granted. It never fails the switch.
+     */
+    private static void regrantWatch(Context c, Adb adb) {
+        Prefs.reload();   // Home Settings saves from :home
+        if (!Prefs.topContent().equals(Prefs.TOP_CONTINUE) || WatchNext.allowed(c)) return;
+        try {
+            grantWatch(c, adb);
         } catch (IOException e) {
             AppLog.w("continue watching permission: " + e.getMessage());
         }
@@ -1160,7 +1821,7 @@ final class HomeMode {
      * Apps that saved a Wi-Fi network ("cname" in the Wi-Fi service's list of saved networks), or null when the Wi-Fi
      * service didn't answer (some firmware turns its dumps off): then nobody can tell.
      */
-    private static Set<String> wifiOwners(Adb adb) throws IOException {
+    static Set<String> wifiOwners(Adb adb) throws IOException {
         String out = adb.shell("dumpsys wifi | grep -o -E 'cname=[^ ]*|^Wi-Fi is [a-z]+'");
         if (!out.contains("cname=") && !out.contains("Wi-Fi is")) return null;
         Set<String> owners = new HashSet<>();
@@ -1179,31 +1840,19 @@ final class HomeMode {
      * answers the Home button. Treat that as launcherx, or it stays on and "original" restores the recovery screen.
      */
     private static String realHome(String home) {
-        return home.startsWith(GOOGLE_SETUP + "/") ? GOOGLE_HOME : safeComponent(home);
+        return home.startsWith(GOOGLE_SETUP + "/") ? GOOGLE_HOME : OriginalRecord.safeComponent(home);
     }
 
     private static String originalDream(JSONObject s) {
-        return safeComponent(s.optString("originalDream", ""));
-    }
-
-    // Nested classes ("Outer$Inner") are valid; every shell command that takes one quotes it, so $ stays literal.
-    private static final Pattern COMPONENT = Pattern.compile("[A-Za-z][\\w.]*/[\\w.$]+");
-
-    private static String safeComponent(String component) {
-        return COMPONENT.matcher(component).matches() ? component : "";
-    }
-
-    private static String safeComponents(String components) {
-        for (String one : components.split(",")) {
-            if (safeComponent(one).isEmpty()) return "";
-        }
-        return components;
+        return OriginalRecord.safeComponent(s.optString("originalDream", ""));
     }
 
     private static void restoreScreensaver(Adb adb, JSONObject s) throws IOException {
         // screensaver=false: the TV kept its own, so only ours (set before that) gives way, not one picked meanwhile.
-        if (!Config.SCREENSAVER && !adb.shell("settings get secure screensaver_components").contains(PKG + "/")) return;
-        String saver = safeComponents(s.optString("originalScreensaver", ""));
+        // Fire TV: Free My TV mode never sets ours there (nor records Amazon's), so Original only undoes an old version's.
+        // Never recorded (a list from an older version): one that isn't ours stays too.
+        if ((!Config.SCREENSAVER || AMAZON || !s.has("originalScreensaver")) && !adb.shell("settings get secure screensaver_components").contains(PKG + "/")) return;
+        String saver = OriginalRecord.safeComponents(s.optString("originalScreensaver", ""));
         if (saver.isEmpty()) adb.shell("settings delete secure screensaver_components");
         else adb.shell("settings put secure screensaver_components '" + saver + "'");
     }
@@ -1211,7 +1860,7 @@ final class HomeMode {
     /** The system's default screensaver ("package/service"), or "". */
     private static String defaultDream(Adb adb) throws IOException {
         String d = adb.shell("settings get secure screensaver_default_component").trim();
-        return d.contains("/") && !d.startsWith(PKG + "/") ? safeComponent(d) : "";
+        return d.contains("/") && !d.startsWith(PKG + "/") ? OriginalRecord.safeComponent(d) : "";
     }
 
     /** The recorded home screen or Google TV's: both stay on while Google TV's setup app is on, and after a revert. */
@@ -1233,6 +1882,18 @@ final class HomeMode {
             if (line.startsWith("package:")) out.add(line.substring(8));
         }
         return out;
+    }
+
+    /** The packages off now. An error when the answer didn't finish: it must not read as "nothing is off". */
+    private static Set<String> offNow(Adb adb) throws IOException {
+        Set<String> off = OriginalRecord.offNow(adb.shell("pm list packages -d && echo checked"));
+        if (off == null) throw new IOException("pm list packages -d: no answer");
+        return off;
+    }
+
+    /** Whether this home screen is one of the TV's own apps and on; never Android's bare "fallback home". */
+    private static boolean systemHomeOn(Adb adb, String home) throws IOException {
+        return !home.contains("FallbackHome") && packages(adb, "-s -e").contains(packageOf(home));
     }
 
     private static Adb connect(Context c, JSONObject s) throws IOException {
@@ -1355,6 +2016,35 @@ final class HomeMode {
 
     // MARK: - State (a file shared by the two processes; atomic writes)
 
+    private static final String HOME_HOLD = "home-hold";
+    private static final long HOLD_MAX = 30_000;
+
+    /**
+     * Fire TV: leave Amazon's launcher alone for a moment, so the settings it opens are not covered by our home screen.
+     * TV Settings is part of the launcher (SettingsActivity starts its home with navigate_node=l_settings), so it
+     * reports the same window as Home and would otherwise be taken over at once.
+     */
+    static void holdHome(Context c, long ms) {
+        if (!AMAZON) return;
+        try (FileOutputStream out = new FileOutputStream(new File(c.getFilesDir(), HOME_HOLD))) {
+            out.write(Long.toString(System.currentTimeMillis() + ms).getBytes(StandardCharsets.US_ASCII));
+        } catch (IOException e) {
+            AppLog.w("home hold: " + e.getMessage());
+        }
+    }
+
+    static boolean homeHeld(Context c) {
+        try (FileInputStream in = new FileInputStream(new File(c.getFilesDir(), HOME_HOLD))) {
+            byte[] data = new byte[32];
+            int n = in.read(data);
+            if (n <= 0) return false;
+            long left = Long.parseLong(new String(data, 0, n, StandardCharsets.US_ASCII).trim()) - System.currentTimeMillis();
+            return left > 0 && left <= HOLD_MAX;   // a clock set back since must not hold Home for good
+        } catch (IOException | NumberFormatException e) {
+            return false;
+        }
+    }
+
     static JSONObject state(Context c) {
         synchronized (FILE_LOCK) {
             File f = new File(c.getFilesDir(), "home-state.json");
@@ -1443,15 +2133,47 @@ final class HomeMode {
      */
     private static final String RECORD = "free_my_tv_disabled";
 
-    private static Set<String> recorded(Adb adb) {
-        Set<String> out = new HashSet<>();
+    /** Beside the list, what was there before the switch (OriginalRecord): written before anything goes off. */
+    private static final String ORIGINAL_RECORD = "free_my_tv_original";
+
+    /**
+     * Whether something a switch changed is still recorded in the TV's settings: then *Original* has work to do even
+     * when the state file says original (after an uninstall or Clear data, or an Original that partly worked). Read
+     * without ADB: Android lets any app read a global setting that isn't one of its own. Not on Fire TV, where the
+     * state alone gives the Home button back.
+     */
+    static boolean pending(Context c) {
+        if (AMAZON) return false;
         try {
-            String v = adb.shell("settings get global " + RECORD).trim();
-            if (!v.isEmpty() && !v.equals("null")) for (String pkg : v.split(",")) if (pkg.matches("[\\w.]+")) out.add(pkg);
-        } catch (IOException e) {
+            return OriginalRecord.pending(android.provider.Settings.Global.getString(c.getContentResolver(), RECORD),
+                    android.provider.Settings.Global.getString(c.getContentResolver(), ORIGINAL_RECORD));
+        } catch (RuntimeException e) {
             AppLog.w("could not read the record of what we turned off: " + e.getMessage());
+            return false;
         }
-        return out;
+    }
+
+    /** With no original recorded in the state file (a reinstall, Clear data), takes the TV's record of it, into {@code s} too. */
+    private static boolean adopt(Context c, Adb adb, JSONObject s) throws IOException, JSONException {
+        if (s.has("originalHome")) return false;
+        OriginalRecord r = OriginalRecord.read(adb.shell("settings get global " + ORIGINAL_RECORD));
+        if (r == null) return false;
+        JSONObject latest = state(c);
+        for (JSONObject one : new JSONObject[] {s, latest}) {
+            one.put("originalHome", r.home).put("originalDream", r.dream).put("originalScreensaver", r.saver)
+                    .put("originalJmHome", r.jm);
+        }
+        save(c, latest);
+        return true;
+    }
+
+    private static void recordOriginal(Adb adb, JSONObject s) throws IOException {
+        adb.shell("settings put global " + ORIGINAL_RECORD + " '" + OriginalRecord.write(s.optString("originalHome", ""),
+                s.optString("originalDream", ""), s.optString("originalScreensaver", ""), s.optString("originalJmHome", "")) + "'");
+    }
+
+    private static Set<String> recorded(Adb adb) throws IOException {
+        return OriginalRecord.packages(adb.shell("settings get global " + RECORD));
     }
 
     /**
@@ -1481,14 +2203,23 @@ final class HomeMode {
         return stuck;
     }
 
-    private static void record(Adb adb, Set<String> disabled) {
-        List<String> list = new ArrayList<>();
-        for (String pkg : sorted(disabled)) if (pkg.matches("[\\w.]+")) list.add(pkg);
+    /**
+     * Writes the list: {@code disabled} and what it already had, minus those back on, plus {@code going}, the ones about
+     * to go off (written first, so a switch cut short leaves none unrecorded). A read that fails leaves it as it was.
+     * Whether it ended empty.
+     */
+    private static boolean record(Adb adb, Set<String> disabled, Set<String> going) {
         try {
+            Set<String> offNow = OriginalRecord.offNow(adb.shell("pm list packages -d && echo checked"));
+            Set<String> list = OriginalRecord.keep(disabled, recorded(adb), offNow);
+            list.addAll(going);
+            list.removeIf(pkg -> !pkg.matches("[\\w.]+"));
             adb.shell(list.isEmpty() ? "settings delete global " + RECORD
-                    : "settings put global " + RECORD + " " + String.join(",", list));
+                    : "settings put global " + RECORD + " " + String.join(",", sorted(list)));
+            return list.isEmpty();
         } catch (IOException e) {
             AppLog.w("could not save the record of what we turned off: " + e.getMessage());
+            return false;
         }
     }
 
